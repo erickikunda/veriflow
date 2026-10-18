@@ -1,15 +1,19 @@
 """Experimental durable discovery with explicit, bounded Joern profiles."""
 
+import contextlib
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
+import threading
+import time
 from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
-from veriflow import joern_profiles
+from veriflow import joern_cpg, joern_profiles
 from veriflow.domain import VeriFlowError
 from veriflow.indexing import verified_source
 from veriflow.intake import now
@@ -31,6 +35,8 @@ SUFFIXES = {
     "cpp": (".cpp", ".h", ".hpp"),
 }
 PYTHON_RULE = "veriflow/joern-python-lookup-system-v1"
+# Process groups of the Joern stages now running; stop_running kills them from another thread.
+_running, _running_lock, _halted = set(), threading.Lock(), threading.Event()
 
 
 def stage(command, root, name, timeout, *, rust_home=None):
@@ -52,23 +58,50 @@ def stage(command, root, name, timeout, *, rust_home=None):
     if os.environ.get("JAVA_HOME"):
         env["JAVA_HOME"] = os.environ["JAVA_HOME"]
     with (root / f"{name}.log").open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            cwd=root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            start_new_session=True,
-        )
+        with _running_lock:
+            if _halted.is_set():
+                raise VeriFlowError(f"Joern {name} was stopped")
+            process = subprocess.Popen(
+                command,
+                cwd=root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+            _running.add(process.pid)
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             raise VeriFlowError(f"Joern {name} timed out") from None
+        except BaseException:
+            # Its own session never gets the terminal's interrupt; never leave it running.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        finally:
+            with _running_lock:
+                _running.discard(process.pid)
     if code:
         raise VeriFlowError(f"Joern {name} failed; inspect stage log")
+
+
+def allow_running():
+    """Let Joern stages start again after stop_running."""
+    _halted.clear()
+
+
+def stop_running():
+    """Kill every running Joern stage and start no new one, for an interrupt on another thread."""
+    with _running_lock:
+        _halted.set()
+        for pid in list(_running):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGKILL)
 
 
 def decode_output(raw, language="java", rule=RULE):
@@ -205,10 +238,16 @@ def discover(
     extraction_timeout=None,
     discovery_profile=None,
     profile_binding=None,
+    share_cpg=False,
+    heap_mb=2048,
+    pause_worker=False,
 ):
     """Explicit local opt-in; caller supplies trusted tools, never repository scripts.
 
-    profile_binding runs an unapproved draft binding; only profile tests pass it.
+    profile_binding runs an unapproved draft binding; only profile tests pass it. With
+    share_cpg, profiles of one snapshot and language reuse one checked source copy and CPG.
+    With pause_worker, other threads of this process may take the worker lock while prepare and
+    analyze run; everything they produce is checked again before the attempt is stored.
     """
     language = language or ("csharp" if repair_dir is not None else "java")
     if language not in SUFFIXES or (language == "csharp") != (repair_dir is not None):
@@ -231,6 +270,9 @@ def discover(
     extraction_timeout = timeout if extraction_timeout is None else extraction_timeout
     if type(extraction_timeout) is not int or not 1 <= extraction_timeout <= 3600:
         raise VeriFlowError("Extraction timeout must be between 1 and 3600 seconds")
+    if type(heap_mb) is not int or not 1024 <= heap_mb <= 262144:
+        raise VeriFlowError("Joern heap must be between 1024 and 262144 MB")
+    heap = joern_cpg.heap_flag(heap_mb)
     home = Path(joern_home).resolve(strict=True)
     if not (home / "lib" / f"io.joern.joern-cli-{VERSION}.jar").is_file():
         raise VeriFlowError("Expected pinned Joern version layout not found")
@@ -247,14 +289,16 @@ def discover(
         "c": "c2cpg.sh",
         "cpp": "c2cpg.sh",
     }[language]
-    frontend = [str(home / frontend_name), "-J-Xmx2g"]
+    frontend = [str(home / frontend_name), f"-J-Xmx{heap}"]
     repair_identity = None
     if repair_dir is not None:
         from veriflow.joern_csharp import repaired_frontend
 
         frontend, repair_identity = repaired_frontend(store, home, Path(repair_dir))
+        frontend = [f"-Xmx{heap}" if part == "-Xmx2g" else part for part in frontend]
     store.require_initialized()
-    with exclusive_worker(store.root):
+    with exclusive_worker(store.root) as worker, contextlib.ExitStack() as build_lock:
+        paused = worker.paused if pause_worker else contextlib.nullcontext
         run, manifest, tree = verified_source(store, run_id)
         selected = [f for f in manifest.files if f.path.endswith(SUFFIXES[language])]
         if not selected:
@@ -270,7 +314,24 @@ def discover(
         attempt_id = str(uuid4())
         root = store.root / "scans" / attempt_id
         root.mkdir(parents=True, mode=0o700)
-        source = root / "source"
+        source, cpg, shared = root / "source", root / "cpg.bin", None
+        prepared_input = {"kind": "joern_cpg", "path": str(cpg)}
+        if share_cpg:
+            key = joern_cpg.cpg_key(
+                VERSION,
+                language,
+                frontend_name,
+                repair_identity,
+                manifest.snapshot_id,
+                prepared,
+                cargo,
+                joern_cpg.tool_fingerprint(home, rust_toolchain),
+            )
+            shared = joern_cpg.location(store, key)
+            source, cpg = shared.source, shared.cpg
+            # Native paths point into the shared copy; the evidence gate reads it from here.
+            # The evidence gate finds the shared source from this key, never from a path.
+            prepared_input = {"kind": "joern_cpg", "path": str(cpg), "shared_cpg": {"key": key}}
         report = {
             "schema_version": "1",
             "report_kind": "static_candidates",
@@ -293,7 +354,7 @@ def discover(
                 if language in {"javascript", "typescript", "go", "rust", "c", "cpp"}
                 else "experimental-4",
             },
-            "prepared_input": {"kind": "joern_cpg", "path": str(root / "cpg.bin")},
+            "prepared_input": prepared_input,
             "candidate_count": None,
             "verified_finding_count": None,
             "coverage_verified": False,
@@ -303,7 +364,7 @@ def discover(
             "timeout_seconds_per_stage": timeout,
             "extraction_timeout_seconds": extraction_timeout,
             "query_timeout_seconds": timeout,
-            "requested_heap_mb_per_jvm": 2048,
+            "requested_heap_mb_per_jvm": heap_mb,
             "raw_sarif_path": str(root / "results.sarif"),
             "log_path": str(root / "analyze.log"),
             "limitations": list(profile.limitations),
@@ -327,16 +388,41 @@ def discover(
         with store.transaction() as session:
             session.add(ScanAttempt(id=attempt_id, run_id=run_id, created_at=now(), report=report))
         candidates = []
-        active_stage = "source_copy"
+        stage_seconds, clock = {}, [None, time.monotonic()]
+
+        def enter(name):
+            # Elapsed wall-clock time per stage; a failed stage keeps the time until failure.
+            moment = time.monotonic()
+            if clock[0] is not None:
+                stage_seconds[clock[0]] = round(moment - clock[1], 3)
+            clock[:] = [name, moment]
+            return name
+
+        active_stage = enter("source_copy")
         try:
-            for record in prepared:
+            reused, published = False, None
+            if shared is not None:
+                try:
+                    # Held until the attempt ends, so a paused build is never cleared under it.
+                    build_lock.enter_context(joern_cpg.building(store, shared))
+                    reused = joern_cpg.open_shared(store, shared)
+                    # Check a reused copy before anything below reads it.
+                    published = joern_cpg.check(shared, prepared, cargo) if reused else None
+                except VeriFlowError as exc:
+                    # Never use, delete or overwrite a copy that fails; build privately instead.
+                    build_lock.close()
+                    rejected = {"key": shared.key, "reason": str(exc)}
+                    shared, reused, source, cpg = None, False, root / "source", root / "cpg.bin"
+                    prepared_input.pop("shared_cpg")
+                    prepared_input.update(path=str(cpg), shared_cpg_rejected=rejected)
+            for record in [] if reused else prepared:
                 target = source / record.path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 content = (tree / record.path).read_bytes()
                 if hashlib.sha256(content).hexdigest() != record.sha256:
                     raise VeriFlowError("Source integrity changed")
                 target.write_bytes(content)
-            if cargo is not None:
+            if cargo is not None and not reused:
                 (source / "Cargo.toml").write_bytes(cargo)
             endpoint_args = []
             endpoint_digest = None
@@ -376,42 +462,58 @@ def discover(
                 }
                 endpoint_args = ["--param", f"endpointFile={endpoint_path}"]
             query = root / "query.sc"
-            active_stage = "query_load"
+            active_stage = enter("query_load")
             query.write_bytes(joern_profiles.read_query(profile))
             query_digest = hashlib.sha256(query.read_bytes()).hexdigest()
             report["query_sha256"] = query_digest
-            active_stage = "prepare"
-            stage(
-                frontend
-                + [
-                    str(source),
-                    "--output",
-                    str(root / "cpg.bin"),
-                ],
-                root,
-                "prepare",
-                extraction_timeout,
-                **stage_options,
-            )
-            active_stage = "analyze"
-            stage(
-                [
-                    str(home / "joern"),
-                    "-J-Xmx2g",
-                    "--script",
-                    str(query),
-                    "--param",
-                    f"cpgFile={root / 'cpg.bin'}",
-                    "--param",
-                    f"outFile={root / 'flows.json'}",
-                ]
-                + endpoint_args,
-                root,
-                "analyze",
-                timeout,
-                **stage_options,
-            )
-            active_stage = "normalize_and_verify"
+            active_stage = enter("prepare")
+
+            def keep_build_log():
+                # Diagnostics read the build log from the attempt, built here or earlier.
+                if shared is not None and (shared.root / "prepare.log").is_file():
+                    shutil.copyfile(shared.root / "prepare.log", root / "prepare.log")
+
+            if not reused:
+                try:
+                    with paused():
+                        stage(
+                            frontend + [str(source), "--output", str(cpg)],
+                            root if shared is None else shared.root,
+                            "prepare",
+                            extraction_timeout,
+                            **stage_options,
+                        )
+                finally:
+                    keep_build_log()
+                published = None if shared is None else joern_cpg.publish(shared, attempt_id)
+            else:
+                keep_build_log()
+            if shared is not None:
+                prepared_input["shared_cpg"].update(
+                    reused=reused,
+                    cpg_sha256=published["cpg_sha256"],
+                    built_by_attempt=published["built_by_attempt"],
+                )
+            active_stage = enter("analyze")
+            with paused():
+                stage(
+                    [
+                        str(home / "joern"),
+                        f"-J-Xmx{heap}",
+                        "--script",
+                        str(query),
+                        "--param",
+                        f"cpgFile={cpg}",
+                        "--param",
+                        f"outFile={root / 'flows.json'}",
+                    ]
+                    + endpoint_args,
+                    root,
+                    "analyze",
+                    timeout,
+                    **stage_options,
+                )
+            active_stage = enter("normalize_and_verify")
             verified_source(store, run_id)
             for record in prepared:
                 if hashlib.sha256((source / record.path).read_bytes()).hexdigest() != record.sha256:
@@ -425,6 +527,8 @@ def discover(
                 raise VeriFlowError("Prepared Cargo metadata changed")
             if hashlib.sha256(query.read_bytes()).hexdigest() != query_digest:
                 raise VeriFlowError("Query changed")
+            if shared is not None and joern_cpg.file_sha256(cpg) != published["cpg_sha256"]:
+                raise VeriFlowError("Shared CPG changed during analysis")
             with (root / "flows.json").open("rb") as handle:
                 raw = handle.read(MAX_SARIF_BYTES + 1)
             report["native_output_sha256"] = hashlib.sha256(raw).hexdigest()
@@ -462,10 +566,16 @@ def discover(
                 process_stages_completed=True,
             )
         except (VeriFlowError, OSError) as exc:
+            if not worker.held:
+                # The lock was not taken back: write nothing; the attempt stays running.
+                raise
             candidates = []
             report.update(
                 status="failed", failure_kind=type(exc).__name__, failed_stage=active_stage
             )
+        build_lock.close()
+        enter(None)
+        report["stage_seconds"] = stage_seconds
         report["joern_diagnostics"] = observe_logs(root, selected)
         with store.transaction() as session:
             for candidate in candidates:

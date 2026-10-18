@@ -1,6 +1,8 @@
 """Local SQLAlchemy persistence with explicit migrations and transaction control."""
 
+import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
@@ -300,20 +302,153 @@ class Store:
         self.engine.dispose()
 
 
-@contextmanager
-def exclusive_worker(root: Path):
-    """One local worker; the OS releases ownership if the process dies.
+WORKER_BUSY = "A local worker already owns this state directory"
+# How long exclusive_worker waits by default in this process; see patient_workers.
+_patience = 0.0
 
-    This is deliberately not a distributed lease or the production scheduler.
+
+def patience() -> float:
+    return _patience
+
+
+@contextmanager
+def patient_workers(seconds: float):
+    """Inside, every exclusive_worker in this process waits up to seconds before failing.
+
+    For a process whose threads take turns with the lock, such as a scan that pauses it.
+    """
+    global _patience
+    previous, _patience = _patience, seconds
+    try:
+        yield
+    finally:
+        _patience = previous
+
+
+def _acquire(handle, wait_seconds, message, step=0.25, admit=None):
+    """Poll for the lock; short turns between threads keep the first waits short too.
+
+    admit, when given, is asked once the lock is held; False releases it and polls on.
     """
     import fcntl
 
-    with (root / "worker.lock").open("a") as handle:
+    deadline, delay = time.monotonic() + wait_seconds, 0.01
+    while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise VeriFlowError("A local worker already owns this state directory") from exc
+            if admit is None or admit():
+                return
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        except BlockingIOError:
+            pass
+        if time.monotonic() >= deadline:
+            raise VeriFlowError(message)
+        time.sleep(delay)
+        delay = min(delay * 2, step)
+
+
+def _paused_elsewhere(root: Path) -> bool:
+    """True while another live process has paused its worker lock; see WorkerLock.paused.
+
+    The OS frees the marker if that process dies, so a crash never leaves the state blocked.
+    """
+    import fcntl
+
+    path = root / "worker-pause.lock"
+    if not path.exists():
+        return False
+    with path.open("a+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.seek(0)
+            return handle.read().strip() != str(os.getpid())
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+
+
+class WorkerLock:
+    """The held worker lock; paused() lets this process's other threads in during a long,
+    self-checked step."""
+
+    def __init__(self, handle, root):
+        self.handle, self.root, self.held = handle, root, True
+
+    @contextmanager
+    def paused(self, wait_back: float = 3600):
+        """Release the lock to this process only; another process still finds it busy.
+
+        If the lock cannot be taken back, held stays False and the caller must not write.
+        """
+        import fcntl
+
+        with (self.root / "worker-pause.lock").open("a+") as marker:
+            # Taken before the worker lock is released, so no other process slips in between.
+            _acquire(marker, wait_back, WORKER_BUSY)
+            marker.seek(0)
+            marker.truncate()
+            marker.write(str(os.getpid()))
+            marker.flush()
+            self.held = False
+            fcntl.flock(self.handle, fcntl.LOCK_UN)
+            try:
+                yield
+            finally:
+                try:
+                    # Take the lock back before any state is written again.
+                    _acquire(self.handle, max(wait_back, _patience), WORKER_BUSY)
+                    self.held = True
+                finally:
+                    fcntl.flock(marker, fcntl.LOCK_UN)
+
+
+@contextmanager
+def exclusive_worker(root: Path, wait_seconds: float | None = None):
+    """One local worker; the OS releases ownership if the process dies.
+
+    With wait_seconds (or inside patient_workers), wait that long for another worker instead of
+    failing at once. This is deliberately not a distributed lease or the production scheduler.
+    """
+    import fcntl
+
+    wait = _patience if wait_seconds is None else wait_seconds
+    with (root / "worker.lock").open("a") as handle:
+        _acquire(handle, wait, WORKER_BUSY, admit=lambda: not _paused_elsewhere(root))
+        lock = WorkerLock(handle, root)
+        try:
+            yield lock
+        finally:
+            if lock.held:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def calls_in_flight(root: Path, wait_seconds: float = 0):
+    """Held while provider calls run outside exclusive_worker, so no sweep marks them unknown.
+
+    A sweep's probe holds the lock for an instant; wait_seconds rides over that.
+    """
+    import fcntl
+
+    with (root / "inflight.lock").open("a") as handle:
+        _acquire(handle, wait_seconds, "Another process already has provider calls in flight", 0.1)
         try:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def calls_may_be_in_flight(root: Path) -> bool:
+    """True while a live process holds calls_in_flight; the OS frees it if that process dies."""
+    import fcntl
+
+    path = root / "inflight.lock"
+    if not path.exists():
+        return False
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False

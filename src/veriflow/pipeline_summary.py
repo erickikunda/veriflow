@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from datetime import UTC, datetime
 
+from veriflow.pipeline_timing import by_stage, merge
 from veriflow.reports import markdown_cell
 
 NOTICE = (
@@ -41,6 +42,7 @@ PROBLEM_STATUSES = {"scope_error", "scan_error", "scan_failed"}
 # Triage states that carry no model answer; the candidate still needs an LLM pass.
 NO_RESULT_STATES = {
     "unknown",
+    "rate_limited",
     "budget_exhausted",
     "request_limit_exhausted",
     "unsupported_rule",
@@ -172,6 +174,7 @@ def repository_summary(state, options):
         "snapshot_id": state["snapshot_id"],
         "detected_languages": state["detected_languages"],
         "duration_seconds": state.get("duration_seconds"),
+        "time_by_stage": by_stage(state.get("steps", [])),
         "provider": options.config.provider,
         "model": options.config.model,
         "unmetered": options.unmetered,
@@ -220,6 +223,7 @@ def run_summary(
     duration_seconds,
     manifest_name,
     provider_unavailable=False,
+    provider_stop_reason=None,
     profile_catalog=None,
 ):
     statuses = Counter(item["status"] for item in results)
@@ -230,6 +234,7 @@ def run_summary(
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "started_at": started_at,
         "duration_seconds": duration_seconds,
+        "time_by_stage": merge(item.get("time_by_stage") for item in results),
         "manifest": manifest_name,
         "status": "failed"
         if statuses["failed"]
@@ -243,6 +248,7 @@ def run_summary(
         "llm_discovery": options.discovery is not None,
         "repository_statuses": dict(statuses),
         "provider_unavailable": provider_unavailable,
+        "provider_stop_reason": provider_stop_reason,
         "profile_catalog": profile_catalog,
         "totals": {
             "repositories": len(results),
@@ -277,6 +283,14 @@ def run_summary(
     }
 
 
+def timing_section(summary):
+    rows = [
+        [stage, total["steps"], total["seconds"]]
+        for stage, total in (summary.get("time_by_stage") or {}).items()
+    ]
+    return ("Time by stage", "table", (["Stage", "Steps", "Seconds"], rows))
+
+
 def _sections(summary):
     yes = {True: "yes", False: "no"}
     settings = [
@@ -298,8 +312,8 @@ def _sections(summary):
             ["Runtime profiles", ", ".join(profile_catalog.get("runtime_profiles", [])) or "none"],
             ["Runtime profiles skipped", len(profile_catalog.get("problems", []))],
             [
-                "Provider stopped after repeated unknown outcomes",
-                yes[summary["provider_unavailable"]],
+                "Provider traffic stopped (repeated unknown or HTTP 429 outcomes)",
+                summary.get("provider_stop_reason") or yes[summary["provider_unavailable"]],
             ],
             ["Repositories", totals["repositories"]],
             ["Candidates", totals["candidates"]],
@@ -339,6 +353,7 @@ def _sections(summary):
                     repos,
                 ),
             ),
+            timing_section(summary),
             ("Advisory categories", "table", (["Outcome", "Meaning"], legend)),
             ("Limitations", "list", summary["limitations"]),
         ]
@@ -440,6 +455,7 @@ def _sections(summary):
                 profiles,
             ),
         ),
+        timing_section(summary),
         ("Pipeline steps", "table", (["Step", "Status", "Seconds", "Error"], steps)),
         ("Problems", "list", summary["problems"] or ["none recorded"]),
         ("Coverage gaps", "list", summary["coverage_gaps"] or ["none recorded"]),

@@ -51,9 +51,7 @@ def test_invalid_credentials_sanitized(tmp_path, value):
 
 def test_native_https_private_fetch(tmp_path):
     def run(*args):
-        return subprocess.run(
-            args, check=True, capture_output=True
-        ).stdout
+        return subprocess.run(args, check=True, capture_output=True).stdout
 
     source = tmp_path / "source"
     run("git", "init", "-b", "main", str(source))

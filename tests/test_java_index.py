@@ -52,9 +52,7 @@ def test_snapshot_index_reuse_and_failed_file_coverage(store, archive, manifest,
         assert result["syntax_gate"] == "blocked"
         assert result["java_files"] == 2 and result["parsed_java_files"] == 1
         assert result["semantic_resolution"] == "not_qualified"
-        monkeypatch.setattr(
-            "veriflow.java_index.parse_isolated", lambda _: pytest.fail("reparsed")
-        )
+        monkeypatch.setattr("veriflow.java_index.parse_isolated", lambda _: pytest.fail("reparsed"))
         assert build_java_index(store, run) == result
 
 

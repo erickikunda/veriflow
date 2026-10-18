@@ -82,6 +82,11 @@ def test_durable_discovery_and_failure(
 
     monkeypatch.setattr(joern, "stage", fake)
     report = joern.discover(store, run, home, language=language)
+    stages = ["source_copy", "query_load", "prepare"]
+    if not failed:
+        stages += ["analyze", "normalize_and_verify"]
+    assert list(report["stage_seconds"]) == stages
+    assert all(seconds >= 0 for seconds in report["stage_seconds"].values())
     retrieved = scan_report(store, "example", run, report["attempt_id"])
     assert retrieved["status"] == ("failed" if failed else "partial")
     assert retrieved["candidate_count"] == (None if failed else 1)

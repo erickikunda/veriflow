@@ -56,3 +56,27 @@ def test_empty_state_and_linked_area(store, tmp_path):
     result = storage_audit(store)
     assert result["status"] == "incomplete" and result["items"] == []
     assert result["issues"] == [{"area": "codeql", "issue": "area_link_skipped"}]
+
+
+def test_shared_cpg_copies_are_listed_with_their_references(store, scanned):
+    from veriflow.persistence import ScanAttempt
+
+    used, stale = "c" * 64, "d" * 64
+    for key in (used, stale):
+        (store.root / "scans" / "cpg" / key / "source").mkdir(parents=True)
+        (store.root / "scans" / "cpg" / key / "cpg.bin").write_bytes(b"graph")
+    (store.root / "scans" / "cpg" / "not-a-key").mkdir()
+    with store.transaction() as session:
+        attempt = session.get(ScanAttempt, scanned[2])
+        attempt.report = {
+            **attempt.report,
+            "prepared_input": {"kind": "joern_cpg", "shared_cpg": {"key": used}},
+        }
+    result = storage_audit(store)
+    rows = {(row["area"], row["entry"]): row for row in result["items"]}
+    assert ("scans", "cpg") not in rows
+    assert rows[("scans/cpg", used)]["reference_status"] == "referenced"
+    assert rows[("scans/cpg", stale)]["reference_status"] == "unreferenced"
+    assert rows[("scans/cpg", "not-a-key")]["reference_status"] == "unrecognized"
+    assert rows[("scans/cpg", used)]["logical_bytes"] == 5
+    assert (store.root / "scans" / "cpg" / stale / "cpg.bin").is_file()

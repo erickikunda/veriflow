@@ -6,11 +6,14 @@ import hashlib
 import io
 import json
 import os
+import queue
 import re
 import socket
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -20,23 +23,25 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from veriflow import joern_pipeline, joern_profiles, joern_selection
+from veriflow import joern, joern_pipeline, joern_profiles, joern_selection, persistence
 from veriflow.artifacts import ArtifactStore, open_scoped_source
 from veriflow.bundles import build_bundle, canonical
 from veriflow.claims import bundle_engine
 from veriflow.domain import VeriFlowError
-from veriflow.indexing import verified_source
+from veriflow.indexing import verification_scope, verified_source
 from veriflow.intake import MAX_CSV_BYTES, MAX_ROWS, process, render_json, submit
 from veriflow.joern_claims import policy_for
 from veriflow.llm_discovery import DISCOVERY_SUFFIXES, DiscoveryOptions, run_hybrid_discovery
-from veriflow.models import ModelConfig
+from veriflow.models import ModelConfig, retry_rate_limited
 from veriflow.persistence import (
     Candidate,
+    DiscoveryCall,
     ImportItem,
     Run,
     ScanAttempt,
     Snapshot,
     TriageCall,
+    calls_in_flight,
     exclusive_worker,
 )
 from veriflow.pipeline import discovery_anchor
@@ -44,7 +49,15 @@ from veriflow.pipeline_summary import repository_summary, run_summary, write_sum
 from veriflow.reports import get_report, publish_report, render_report
 from veriflow.scan_advisory import CountingAdapter
 from veriflow.scanning import scan_report, scan_report_markdown
-from veriflow.triage import set_budget, triage, triage_report
+from veriflow.triage import (
+    DEFERRED,
+    PendingTriage,
+    finish_triage,
+    mark_interrupted,
+    prepare_triage,
+    set_budget,
+    triage_report,
+)
 
 USABLE = {"partial", "completed"}
 # Every later request in the run would stop the same way; continuing only adds log noise.
@@ -60,6 +73,15 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 PAGE = 1000
 # Consecutive fresh provider calls ending "unknown" before triage stops for the whole run.
 BREAKER_LIMIT = 3
+# Consecutive calls still refused with HTTP 429 after their retries before the run stops.
+RATE_LIMIT_STOP = 3
+# A finished provider call may already be charged; wait this long for the worker lock.
+FINISH_LOCK_WAIT = 3600
+# With scan and triage overlapped, each worker waits this long for the other's turn.
+WORKER_WAIT = 3600
+# After an interrupt, how long the scan thread gets to record its killed stage.
+INTERRUPT_JOIN = 60
+SCAN_DONE = object()
 WORKER_BUSY = "A local worker already owns this state directory"
 sleep = time.sleep
 
@@ -85,20 +107,41 @@ class PipelineOptions:
     budget_micro_usd: int | None = None
     max_requests: int | None = None
     check_connectivity: bool = True
+    triage_concurrency: int = 1
+    share_cpg: bool = True
+    joern_heap_mb: int = 2048
+    overlap_scan_triage: bool = False
 
 
 class ProviderBreaker:
-    """Stops provider traffic for the run after repeated ambiguous outcomes."""
+    """Stops provider traffic for the run after repeated unknown or rate-limited outcomes.
 
-    def __init__(self, limit=None):
-        self.limit, self.consecutive = limit or BREAKER_LIMIT, 0
+    Once tripped it stays tripped, so a late answer from a call in flight cannot reopen it.
+    """
+
+    def __init__(self, limit=None, rate_limit=None):
+        self.limit = limit or BREAKER_LIMIT
+        self.rate_limit = rate_limit or RATE_LIMIT_STOP
+        self.unknown = self.limited = 0
+        self.reason = None
 
     @property
     def tripped(self):
-        return self.consecutive >= self.limit
+        return self.reason is not None
 
     def record(self, state):
-        self.consecutive = self.consecutive + 1 if state == "unknown" else 0
+        if self.tripped:
+            return
+        # A 429 says nothing about an unknown charge, so it leaves that count as it is.
+        if state == "rate_limited":
+            self.limited += 1
+        else:
+            self.limited = 0
+            self.unknown = self.unknown + 1 if state == "unknown" else 0
+        if self.unknown >= self.limit:
+            self.reason = "provider_unavailable"
+        elif self.limited >= self.rate_limit:
+            self.reason = "provider_rate_limited"
 
 
 def now():
@@ -112,21 +155,26 @@ def safe_error(exc):
     return f"{type(exc).__name__}: local operation failed"
 
 
-def transient(exc):
+def transient(exc, worker=True):
     if isinstance(exc, OperationalError):
         text = str(exc.orig).lower()
         return "locked" in text or "busy" in text
-    return isinstance(exc, VeriFlowError) and str(exc) == WORKER_BUSY
+    # Inside patient_workers the lock was already waited for; retrying would multiply the wait.
+    busy = isinstance(exc, VeriFlowError) and str(exc) == WORKER_BUSY
+    return worker and busy and persistence.patience() == 0
 
 
-def with_retry(log, label, operation, attempts=6):
-    """Retry lock contention only; every wrapped stage is idempotent or resumable."""
+def with_retry(log, label, operation, attempts=6, worker=True):
+    """Retry lock contention only; every wrapped stage is idempotent or resumable.
+
+    worker=False leaves a busy worker lock to the operation, which already waited for it.
+    """
     delay = 1
     for attempt in range(1, attempts + 1):
         try:
             return operation()
         except (VeriFlowError, OperationalError) as exc:
-            if not transient(exc) or attempt == attempts:
+            if not transient(exc, worker) or attempt == attempts:
                 raise
             reason = "worker_lock" if isinstance(exc, VeriFlowError) else "sqlite_busy"
             log.write(step=label, status="retrying", reason=reason, attempt=attempt)
@@ -143,6 +191,8 @@ class PipelineLog:
         self.repo_id = None
         self.steps = []
         self.echo = echo or (lambda line: print(line, file=sys.stderr, flush=True))
+        # Provider threads log 429 retries; one line at a time keeps the JSON lines whole.
+        self.lock = threading.Lock()
 
     def begin_repo(self, repo_id, directory):
         self.repo_id, self.repo_path, self.steps = repo_id, directory / "steps.log", []
@@ -151,6 +201,10 @@ class PipelineLog:
         self.repo_id, self.repo_path = None, None
 
     def write(self, **event):
+        with self.lock:
+            self._write(event)
+
+    def _write(self, event):
         event = {"ts": now(), "repo_id": self.repo_id, **event}
         line = json.dumps(event, sort_keys=True, default=str) + "\n"
         for path in (self.path, self.repo_path):
@@ -350,86 +404,102 @@ def prior_attempts(store, run_id):
     return latest
 
 
-def scan_profiles(store, run_id, plan, options, log, profiles):
-    """Append to profiles as each pair finishes, so a later crash keeps earlier results."""
+def scan_profiles(store, run_id, plan, options, log, profiles, on_done=None, stop=None):
+    """Append to profiles as each pair finishes, so a later crash keeps earlier results.
+
+    on_done gets each entry once it is final; stop, when set, starts no further profile.
+    """
     previous = prior_attempts(store, run_id)
     for language, profile in plan:
-        name = profile or "default"
-        entry = {
-            "language": language,
-            "discovery_profile": name,
-            "review_policy": policy_for(language, profile, store),
-            "attempt_id": None,
-            "report_id": None,
-        }
-        profiles.append(entry)
-        if language not in joern_profiles.LANGUAGES:
-            entry.update(status="unsupported_language", action="none")
-            log.write(step=f"scan {language}/{name}", status="skipped", reason=entry["status"])
-            continue
-        selected = joern_profiles.binding(language, profile, store)
-        entry["profile_source"] = selected.source
-        prior = previous.get((language, name))
-        reason = "not_scanned"
-        if prior is not None:
-            status, count, digest = attempt_state(store, prior, with_digest=True)
-            # A failed attempt may not have recorded a query; report the failure first.
-            if status not in USABLE:
-                reason = "previous_attempt_failed"
-            elif digest != selected.query_sha256:
-                reason = "query_changed"
-            elif count == 0 and options.rescan_empty:
-                reason = "empty_rescan_requested"
-            else:
-                reason = None
-        with log.step(f"scan {language}/{name}") as record:
-            if reason is None:
-                entry.update(action="reused", attempt_id=prior)
-            else:
-                entry["action"] = "scanned"
-                record["reason"] = reason
-                try:
-                    result = with_retry(
-                        log,
-                        f"scan {language}/{name}",
-                        lambda language=language, profile=profile: joern_pipeline.scan_run(
-                            store,
-                            run_id,
-                            language,
-                            options.joern_home,
-                            options.joern_repair_dir,
-                            options.rust_home,
-                            options.extraction_timeout,
-                            options.query_timeout,
-                            False,
-                            profile,
-                        ),
-                    )
-                except Exception as exc:
-                    status = "scope_error" if isinstance(exc, VeriFlowError) else "scan_error"
-                    entry.update(status=status, error=safe_error(exc))
-                    record.update(status="failed", error=safe_error(exc))
-                    continue
-                entry["attempt_id"] = result["attempt_id"]
-            status, count = attempt_state(store, entry["attempt_id"])
-            entry.update(
-                analysis_status=status,
-                candidate_count=count,
-                status="scanned" if status in USABLE else "scan_failed",
-            )
-            record.update(
-                action=entry["action"],
-                attempt_id=entry["attempt_id"],
-                analysis_status=status,
-                candidates=count,
-            )
-            if status not in USABLE:
-                record["status"] = "failed"
+        if stop is not None and stop.is_set():
+            break
+        entry = scan_one(store, run_id, language, profile, options, log, profiles, previous)
+        if on_done is not None:
+            on_done(entry)
 
 
-def discover(store, detected, profiles, options, log, passes, breaker):
+def scan_one(store, run_id, language, profile, options, log, profiles, previous):
+    """Scan or reuse one (language, profile) pair; returns its final entry."""
+    name = profile or "default"
+    entry = {
+        "language": language,
+        "discovery_profile": name,
+        "review_policy": policy_for(language, profile, store),
+        "attempt_id": None,
+        "report_id": None,
+    }
+    profiles.append(entry)
+    if language not in joern_profiles.LANGUAGES:
+        entry.update(status="unsupported_language", action="none")
+        log.write(step=f"scan {language}/{name}", status="skipped", reason=entry["status"])
+        return entry
+    selected = joern_profiles.binding(language, profile, store)
+    entry["profile_source"] = selected.source
+    prior = previous.get((language, name))
+    reason = "not_scanned"
+    if prior is not None:
+        status, count, digest = attempt_state(store, prior, with_digest=True)
+        # A failed attempt may not have recorded a query; report the failure first.
+        if status not in USABLE:
+            reason = "previous_attempt_failed"
+        elif digest != selected.query_sha256:
+            reason = "query_changed"
+        elif count == 0 and options.rescan_empty:
+            reason = "empty_rescan_requested"
+        else:
+            reason = None
+    with log.step(f"scan {language}/{name}") as record:
+        if reason is None:
+            entry.update(action="reused", attempt_id=prior)
+        else:
+            entry["action"] = "scanned"
+            record["reason"] = reason
+            try:
+                result = with_retry(
+                    log,
+                    f"scan {language}/{name}",
+                    lambda language=language, profile=profile: joern_pipeline.scan_run(
+                        store,
+                        run_id,
+                        language,
+                        options.joern_home,
+                        options.joern_repair_dir,
+                        options.rust_home,
+                        options.extraction_timeout,
+                        options.query_timeout,
+                        False,
+                        profile,
+                        share_cpg=options.share_cpg,
+                        heap_mb=options.joern_heap_mb,
+                        pause_worker=options.overlap_scan_triage,
+                    ),
+                )
+            except Exception as exc:
+                status = "scope_error" if isinstance(exc, VeriFlowError) else "scan_error"
+                entry.update(status=status, error=safe_error(exc))
+                record.update(status="failed", error=safe_error(exc))
+                return entry
+            entry["attempt_id"] = result["attempt_id"]
+        status, count = attempt_state(store, entry["attempt_id"])
+        entry.update(
+            analysis_status=status,
+            candidate_count=count,
+            status="scanned" if status in USABLE else "scan_failed",
+        )
+        record.update(
+            action=entry["action"],
+            attempt_id=entry["attempt_id"],
+            analysis_status=status,
+            candidates=count,
+        )
+        if status not in USABLE:
+            record["status"] = "failed"
+    return entry
+
+
+def discovery_digest(options):
     # The unmetered overrides change the request, so they must change the request key too.
-    digest = hashlib.sha256(
+    return hashlib.sha256(
         canonical(
             [
                 config_digest(options.discovery.config),
@@ -438,56 +508,83 @@ def discover(store, detected, profiles, options, log, passes, breaker):
             ]
         )
     ).hexdigest()[:16]
+
+
+def discover(store, detected, profiles, options, log, passes, breaker):
+    digest = discovery_digest(options)
     for language in detected:
         anchor = discovery_anchor(profiles, language)
-        if language not in DISCOVERY_SUFFIXES or anchor is None or breaker.tripped:
-            state = (
-                "unsupported_language"
-                if language not in DISCOVERY_SUFFIXES
-                else "no_usable_attempt"
-                if anchor is None
-                else "provider_unavailable"
+        passes.append(discover_language(store, language, anchor, options, log, breaker, digest))
+
+
+def skipped_discovery(log, language, state):
+    log.write(step=f"llm-discovery {language}", status="skipped", reason=state)
+    return {"language": language, "state": state}
+
+
+def discover_language(store, language, anchor, options, log, breaker, digest):
+    """One additive LLM pass for a language, attached to its anchor attempt; returns the pass."""
+    if language not in DISCOVERY_SUFFIXES or anchor is None or breaker.tripped:
+        state = (
+            "unsupported_language"
+            if language not in DISCOVERY_SUFFIXES
+            else "no_usable_attempt"
+            if anchor is None
+            else breaker.reason
+        )
+        return skipped_discovery(log, language, state)
+    with log.step(f"llm-discovery {language}", attempt_id=anchor["attempt_id"]) as record:
+        key = discovery_key(store, f"pipeline-discovery:{anchor['attempt_id']}:{digest}")
+        try:
+            result = with_retry(
+                log,
+                f"llm-discovery {language}",
+                lambda: run_hybrid_discovery(
+                    store, anchor["attempt_id"], replace(options.discovery, request_key=key)
+                ),
             )
-            passes.append({"language": language, "state": state})
-            log.write(step=f"llm-discovery {language}", status="skipped", reason=state)
-            continue
-        with log.step(f"llm-discovery {language}", attempt_id=anchor["attempt_id"]) as record:
-            key = f"pipeline-discovery:{anchor['attempt_id']}:{digest}"
-            try:
-                result = with_retry(
-                    log,
-                    f"llm-discovery {language}",
-                    lambda anchor=anchor, key=key: run_hybrid_discovery(
-                        store, anchor["attempt_id"], replace(options.discovery, request_key=key)
-                    ),
+        except Exception as exc:
+            record.update(status="failed", error=safe_error(exc))
+            return {"language": language, "state": "failed", "reason": safe_error(exc)}
+        if result.get("provider_invocations"):
+            breaker.record(result["state"])
+        _, anchor["candidate_count"] = attempt_state(store, anchor["attempt_id"])
+        record.update(
+            state=result["state"],
+            candidates_created=result.get("candidate_rows_created", 0),
+        )
+        if result["state"] != "completed":
+            record["status"] = "failed"
+        return {
+            "language": language,
+            "attempt_id": anchor["attempt_id"],
+            "state": result["state"],
+            "candidate_rows_created": result.get("candidate_rows_created", 0),
+            "live_model_calls": result.get("live_model_calls", 0),
+            "selection": result.get("selection"),
+        }
+
+
+def discovery_key(store, base):
+    """The stored discovery key, or the next one after an HTTP 429 that was not processed."""
+    with store.transaction() as session:
+        stored = dict(
+            session.execute(
+                select(DiscoveryCall.request_key, DiscoveryCall.state).where(
+                    (DiscoveryCall.request_key == base)
+                    | DiscoveryCall.request_key.startswith(base + ":r")
                 )
-            except Exception as exc:
-                passes.append({"language": language, "state": "failed", "reason": safe_error(exc)})
-                record.update(status="failed", error=safe_error(exc))
-                continue
-            if result.get("provider_invocations"):
-                breaker.record(result["state"])
-            _, anchor["candidate_count"] = attempt_state(store, anchor["attempt_id"])
-            passes.append(
-                {
-                    "language": language,
-                    "attempt_id": anchor["attempt_id"],
-                    "state": result["state"],
-                    "candidate_rows_created": result.get("candidate_rows_created", 0),
-                    "live_model_calls": result.get("live_model_calls", 0),
-                    "selection": result.get("selection"),
-                }
-            )
-            record.update(
-                state=result["state"],
-                candidates_created=result.get("candidate_rows_created", 0),
-            )
-            if result["state"] != "completed":
-                record["status"] = "failed"
+            ).all()
+        )
+    generation = len(stored)
+    if not generation:
+        return base
+    last = base if generation == 1 else f"{base}:r{generation - 1}"
+    return f"{base}:r{generation}" if stored.get(last) == "rate_limited" else last
 
 
 def request_key(store, run_id, identity, retry_unknown):
-    """Stable per request identity; a new generation only when an unknown call is retried."""
+    """Stable per request identity; a new generation after a 429 or for a retried unknown."""
     base = "pipeline-triage:" + hashlib.sha256(canonical(identity)).hexdigest()[:56]
     with store.transaction() as session:
         stored = dict(
@@ -498,7 +595,9 @@ def request_key(store, run_id, identity, retry_unknown):
             ).all()
         )
     generation = len(stored)
-    if generation and not (retry_unknown and stored.get(f"{base}:{generation - 1}") == "unknown"):
+    last = stored.get(f"{base}:{generation - 1}")
+    # A 429 was not processed, so sending it again cannot charge twice.
+    if generation and not (last == "rate_limited" or (retry_unknown and last == "unknown")):
         generation -= 1
     return f"{base}:{generation}"
 
@@ -514,123 +613,353 @@ def fingerprints(store, attempt_id):
         )
 
 
-def triage_candidates(store, run_id, entry, options, adapter, log, name, states, breaker):
-    """Triage each candidate with the gate matching its origin; returns a stop reason."""
+def send(adapter, body, on_retry=None):
+    """One provider call on a pool thread; HTTP 429 is sent again because nothing ran."""
+    return retry_rate_limited(lambda: adapter.invoke(body), sleep, on_retry)
+
+
+def triage_candidates(
+    store, run_id, entry, options, adapter, log, name, states, breaker, timing=None
+):
+    """Triage each candidate with the gate matching its origin; returns a stop reason.
+
+    Bundles, reservations and results stay on this thread, in fingerprint order. Only provider
+    calls run on the pool, at most options.triage_concurrency at a time. After a stop, no new
+    call starts; calls already in flight still finish and are recorded, even after an error.
+    """
     config = config_digest(options.config)
-    for fingerprint in fingerprints(store, entry["attempt_id"]):
-        if breaker.tripped:
-            return "provider_unavailable"
-        try:
-            bundle = with_retry(
-                log,
-                name,
-                lambda fingerprint=fingerprint: build_bundle(
-                    store, entry["attempt_id"], fingerprint, options.envelope
-                ),
-            )
-        except Exception as exc:
-            states["operation_error"] += 1
-            log.write(
-                step=name,
-                status="candidate_failed",
-                candidate=fingerprint[:16],
-                error=safe_error(exc),
-            )
-            continue
-        # Exploratory candidates must meet the exploratory gate, never a Joern profile gate.
-        llm_origin = bundle_engine(bundle) == "llm_discovery"
-        policy = None if llm_origin else entry["review_policy"]
-        if policy is None and not llm_origin and not options.ungated_triage:
-            states["skipped_ungated"] += 1
-            continue
-        identity = [
-            config,
-            adapter.identity,
-            entry["attempt_id"],
-            fingerprint,
-            bundle["bundle_id"],
-            policy,
-            options.unmetered,
-            options.allow_degraded_evidence,
-        ]
-        before = adapter.calls
-        try:
-            key = request_key(store, run_id, identity, options.retry_unknown)
-            result = with_retry(
-                log,
-                name,
-                lambda key=key, policy=policy, bundle_id=bundle["bundle_id"]: triage(
-                    store,
-                    bundle_id,
-                    options.config,
-                    adapter,
-                    key,
-                    review_policy=policy,
-                    unmetered=options.unmetered,
-                    allow_degraded_evidence=options.allow_degraded_evidence,
-                ),
-            )
-        except Exception as exc:
-            states["operation_error"] += 1
-            log.write(
-                step=name,
-                status="candidate_failed",
-                candidate=fingerprint[:16],
-                error=safe_error(exc),
-            )
-            continue
+    timing = Counter() if timing is None else timing
+    in_flight = {}
+    stopped = None
+
+    def failed(fingerprint, exc):
+        states["operation_error"] += 1
+        log.write(
+            step=name, status="candidate_failed", candidate=fingerprint[:16], error=safe_error(exc)
+        )
+
+    def record(fingerprint, result, invoked):
+        nonlocal stopped
         state = result["state"]
         states[state] += 1
-        if adapter.calls > before:
+        if invoked:
             breaker.record(state)
         if state not in {"completed", "evidence_rejected", "advisory_unverified"}:
             log.write(step=name, status="candidate_result", candidate=fingerprint[:16], state=state)
         if state in RUN_STOP_STATES:
-            return state
-    return None
+            stopped = stopped or state
+
+    def settle(done):
+        for future in sorted(done, key=lambda item: in_flight[item][0]):
+            fingerprint, pending = in_flight.pop(future)
+            started = time.monotonic()
+            try:
+                result = with_retry(
+                    log,
+                    name,
+                    lambda pending=pending, future=future: finish_triage(
+                        store, pending, future.result, FINISH_LOCK_WAIT
+                    ),
+                    # finish_triage already waited FINISH_LOCK_WAIT for the lock; once is enough.
+                    worker=False,
+                )
+            except Exception as exc:
+                failed(fingerprint, exc)
+                continue
+            finally:
+                timing["triage_local_seconds"] += time.monotonic() - started
+            record(fingerprint, result, invoked=True)
+
+    def drain():
+        while in_flight:
+            settle(wait(in_flight, return_when=FIRST_COMPLETED).done)
+
+    def prepare(bundle_id, key, policy, defer):
+        return with_retry(
+            log,
+            name,
+            lambda: prepare_triage(
+                store,
+                bundle_id,
+                options.config,
+                adapter,
+                key,
+                review_policy=policy,
+                unmetered=options.unmetered,
+                allow_degraded_evidence=options.allow_degraded_evidence,
+                defer=defer,
+            ),
+        )
+
+    def retried(fingerprint):
+        def note(attempt, delay):
+            log.write(
+                step=name,
+                status="rate_limited_retry",
+                candidate=fingerprint[:16],
+                attempt=attempt,
+                wait_seconds=delay,
+            )
+
+        return note
+
+    with ThreadPoolExecutor(options.triage_concurrency, thread_name_prefix="triage") as pool:
+        try:
+            for fingerprint in fingerprints(store, entry["attempt_id"]):
+                while len(in_flight) >= options.triage_concurrency:
+                    settle(wait(in_flight, return_when=FIRST_COMPLETED).done)
+                if breaker.tripped:
+                    stopped = stopped or breaker.reason
+                if stopped:
+                    break
+                started = time.monotonic()
+                try:
+                    bundle = with_retry(
+                        log,
+                        name,
+                        lambda fingerprint=fingerprint: build_bundle(
+                            store, entry["attempt_id"], fingerprint, options.envelope
+                        ),
+                    )
+                except Exception as exc:
+                    failed(fingerprint, exc)
+                    continue
+                finally:
+                    timing["bundle_seconds"] += time.monotonic() - started
+                # Exploratory candidates must meet the exploratory gate, never a profile gate.
+                llm_origin = bundle_engine(bundle) == "llm_discovery"
+                policy = None if llm_origin else entry["review_policy"]
+                if policy is None and not llm_origin and not options.ungated_triage:
+                    states["skipped_ungated"] += 1
+                    continue
+                identity = [
+                    config,
+                    adapter.identity,
+                    entry["attempt_id"],
+                    fingerprint,
+                    bundle["bundle_id"],
+                    policy,
+                    options.unmetered,
+                    options.allow_degraded_evidence,
+                ]
+                started = time.monotonic()
+                try:
+                    key = request_key(store, run_id, identity, options.retry_unknown)
+                    prepared = prepare(bundle["bundle_id"], key, policy, defer=True)
+                    if prepared is DEFERRED:
+                        # The budget is full only of reservations in flight: settle, then decide.
+                        # Settling times itself; leave it out of this candidate's local time.
+                        paused = time.monotonic()
+                        drain()
+                        started += time.monotonic() - paused
+                        if breaker.tripped or stopped:
+                            stopped = stopped or breaker.reason
+                            break
+                        prepared = prepare(bundle["bundle_id"], key, policy, defer=False)
+                except Exception as exc:
+                    failed(fingerprint, exc)
+                    continue
+                finally:
+                    timing["triage_local_seconds"] += time.monotonic() - started
+                if isinstance(prepared, PendingTriage):
+                    future = pool.submit(send, adapter, prepared.body, retried(fingerprint))
+                    in_flight[future] = fingerprint, prepared
+                else:
+                    record(fingerprint, prepared, invoked=False)
+        finally:
+            # Each call in flight may already be charged; record it before anything else.
+            drain()
+    return stopped
+
+
+def triage_timing(timing, provider_seconds):
+    """Where triage time went, summed per candidate; concurrent calls can exceed wall time."""
+    return {
+        "bundle_seconds": round(timing["bundle_seconds"], 3),
+        "triage_call_seconds": round(timing["triage_local_seconds"] + provider_seconds, 3),
+        "provider_seconds": round(provider_seconds, 3),
+    }
+
+
+class TriageStage:
+    """Triage profile entries one at a time, as they become ready, in the order given."""
+
+    def __init__(self, store, run_id, options, log, breaker):
+        self.store, self.run_id, self.options, self.log, self.breaker = (
+            store,
+            run_id,
+            options,
+            log,
+            breaker,
+        )
+        self.adapter = CountingAdapter(options.adapter)
+        self.totals, self.stopped = Counter(), None
+        self.flight = calls_in_flight(store.root, wait_seconds=30)
+
+    def __enter__(self):
+        self.flight.__enter__()
+        sweep_interrupted(self.store, self.run_id, self.log)
+        return self
+
+    def __exit__(self, *exc):
+        return self.flight.__exit__(*exc)
+
+    def add(self, entry):
+        self.stopped, states = triage_profile(
+            self.store,
+            self.run_id,
+            entry,
+            self.options,
+            self.adapter,
+            self.log,
+            self.breaker,
+            self.stopped,
+        )
+        self.totals.update(states or {})
+
+    def result(self):
+        return {
+            "states": dict(self.totals),
+            "provider_calls": self.adapter.calls,
+            "stopped": self.stopped,
+        }
 
 
 def triage_profiles(store, run_id, profiles, options, log, breaker):
-    adapter = CountingAdapter(options.adapter)
-    totals = Counter()
-    stopped = None
-    for entry in profiles:
-        if entry.get("status") != "scanned" or not entry.get("candidate_count"):
-            continue
-        name = f"triage {entry['language']}/{entry['discovery_profile']}"
-        reason = stopped or ("provider_unavailable" if breaker.tripped else None)
-        if reason:
-            entry["triage"] = {"status": "not_started", "reason": reason}
-            log.write(step=name, status="skipped", reason=reason)
-            continue
-        with log.step(name, review_policy=entry["review_policy"] or "none (ungated)") as record:
-            before = adapter.calls
-            states = Counter()
-            try:
-                stopped = triage_candidates(
-                    store, run_id, entry, options, adapter, log, name, states, breaker
+    with TriageStage(store, run_id, options, log, breaker) as stage:
+        for entry in profiles:
+            stage.add(entry)
+    return stage.result()
+
+
+def scan_and_triage(store, run_id, plan, detected, options, log, state, breaker):
+    """Scan on a worker thread while this thread discovers and triages each finished profile.
+
+    Profiles reach this thread in plan order, so discovery anchors and triage order are those of
+    a sequential run. This thread makes every budget, discovery and triage decision; the scan
+    thread pauses the worker lock only while Joern prepare and analyze run.
+    """
+    ready, stop, failure = queue.Queue(), threading.Event(), []
+
+    def scanner():
+        try:
+            scan_profiles(store, run_id, plan, options, log, state["profiles"], ready.put, stop)
+        except BaseException as exc:
+            failure.append(exc)
+        finally:
+            ready.put(SCAN_DONE)
+
+    digest = discovery_digest(options) if options.discovery is not None else None
+    passes, received = {}, []
+    # Daemon: after an interrupt the process may exit while Joern still runs, as before.
+    thread = threading.Thread(target=scanner, name="scan", daemon=True)
+    joern.allow_running()
+    with persistence.patient_workers(WORKER_WAIT):
+        thread.start()
+        try:
+            with TriageStage(store, run_id, options, log, breaker) as stage:
+                while (entry := ready.get()) is not SCAN_DONE:
+                    received.append(entry)
+                    language = entry["language"]
+                    # The anchor's LLM candidates must exist before the anchor is triaged.
+                    if (
+                        digest is not None
+                        and language not in passes
+                        and discovery_anchor(received, language) is entry
+                    ):
+                        passes[language] = discover_language(
+                            store, language, entry, options, log, breaker, digest
+                        )
+                    stage.add(entry)
+                state["triage"] = stage.result()
+        except BaseException as exc:
+            stop.set()
+            if isinstance(exc, KeyboardInterrupt):
+                # Joern runs in its own session and never sees the interrupt: kill it, so the
+                # attempt is recorded as failed and no JVM outlives this process.
+                joern.stop_running()
+                thread.join(INTERRUPT_JOIN)
+            else:
+                thread.join()
+            raise
+        thread.join()
+        if digest is not None:
+            planned = Counter(language for language, _ in plan)
+            reached = Counter(entry["language"] for entry in received)
+            state["discovery"] = [
+                passes.get(language)
+                or (
+                    # The scan stopped before it reached every profile of this language.
+                    skipped_discovery(log, language, "scan_failed")
+                    if failure and reached[language] < planned[language]
+                    else discover_language(store, language, None, options, log, breaker, digest)
                 )
-            except Exception as exc:
-                entry["triage"] = {
-                    "status": "failed",
-                    "error": safe_error(exc),
-                    "states": dict(states),
-                }
-                record.update(status="failed", error=safe_error(exc))
-                continue
+                for language in detected
+            ]
+    if failure:
+        raise failure[0]
+
+
+def sweep_interrupted(store, run_id, log):
+    """Rows left running by an earlier process; later calls overlap, so none of them may sweep.
+
+    A failure is logged and triage goes on: a row still running is reused, never sent again.
+    """
+    try:
+        with log.step("triage sweep", run_id=run_id) as record:
+            record["marked_unknown"] = with_retry(
+                log, "triage sweep", lambda: mark_interrupted(store, run_id)
+            )
+    except Exception:
+        pass
+
+
+def triage_profile(store, run_id, entry, options, adapter, log, breaker, stopped):
+    """Triage one profile entry in place; returns the stop reason and the states to total."""
+    if entry.get("status") != "scanned" or not entry.get("candidate_count"):
+        return stopped, None
+    name = f"triage {entry['language']}/{entry['discovery_profile']}"
+    reason = stopped or breaker.reason
+    if reason:
+        entry["triage"] = {"status": "not_started", "reason": reason}
+        log.write(step=name, status="skipped", reason=reason)
+        return stopped, None
+    with log.step(name, review_policy=entry["review_policy"] or "none (ungated)") as record:
+        before, seconds_before = adapter.calls, adapter.seconds
+        states, timing = Counter(), Counter()
+        try:
+            # One full snapshot check before and after the profile, not two per candidate;
+            # every quoted file is still hashed against the manifest as it is read.
+            with verification_scope():
+                stopped = triage_candidates(
+                    store, run_id, entry, options, adapter, log, name, states, breaker, timing
+                )
+        except Exception as exc:
             entry["triage"] = {
-                "status": "stopped" if stopped else "completed",
+                "status": "failed",
+                "error": safe_error(exc),
                 "states": dict(states),
-                "provider_calls": adapter.calls - before,
-                **({"reason": stopped} if stopped else {}),
+                "timing": triage_timing(timing, adapter.seconds - seconds_before),
             }
-            totals.update(states)
-            record.update(states=dict(states), provider_calls=adapter.calls - before)
-            if stopped:
-                record.update(status="stopped", reason=stopped)
-            elif set(states) - {"completed", "evidence_rejected", "advisory_unverified"}:
-                record["status"] = "completed_with_gaps"
-    return {"states": dict(totals), "provider_calls": adapter.calls, "stopped": stopped}
+            record.update(status="failed", error=safe_error(exc))
+            return stopped, None
+        entry["triage"] = {
+            "status": "stopped" if stopped else "completed",
+            "states": dict(states),
+            "provider_calls": adapter.calls - before,
+            "timing": triage_timing(timing, adapter.seconds - seconds_before),
+            **({"reason": stopped} if stopped else {}),
+        }
+        record.update(
+            states=dict(states),
+            provider_calls=adapter.calls - before,
+            timing=entry["triage"]["timing"],
+        )
+        if stopped:
+            record.update(status="stopped", reason=stopped)
+        elif set(states) - {"completed", "evidence_rejected", "advisory_unverified"}:
+            record["status"] = "completed_with_gaps"
+    return stopped, states
 
 
 def model_verdicts(store, report):
@@ -795,13 +1124,18 @@ def run_repository(
             detected, plan = joern_selection.selection(manifest, "auto", store)
             state["detected_languages"] = detected
             record.update(detected_languages=detected, profiles=len(plan))
-        scan_profiles(store, state["run_id"], plan, options, log, state["profiles"])
-        if options.discovery is not None:
-            state["discovery"] = []
-            discover(store, detected, state["profiles"], options, log, state["discovery"], breaker)
-        state["triage"] = triage_profiles(
-            store, state["run_id"], state["profiles"], options, log, breaker
-        )
+        if options.overlap_scan_triage:
+            scan_and_triage(store, state["run_id"], plan, detected, options, log, state, breaker)
+        else:
+            scan_profiles(store, state["run_id"], plan, options, log, state["profiles"])
+            if options.discovery is not None:
+                state["discovery"] = []
+                discover(
+                    store, detected, state["profiles"], options, log, state["discovery"], breaker
+                )
+            state["triage"] = triage_profiles(
+                store, state["run_id"], state["profiles"], options, log, breaker
+            )
         state["ledger"] = export(
             store,
             repo_id,
@@ -875,7 +1209,9 @@ def run_pipeline(store, manifest, input_root, output, options, echo=None):
             started_at=started_at,
             duration_seconds=round(time.monotonic() - started, 3),
             manifest_name=manifest.name,
-            provider_unavailable=breaker.tripped,
+            # Unavailable means repeated unknown outcomes only; the stop reason names any stop.
+            provider_unavailable=breaker.reason == "provider_unavailable",
+            provider_stop_reason=breaker.reason,
             profile_catalog=profile_catalog,
         )
         write_summary(output / "summary", summary)
@@ -890,7 +1226,8 @@ def run_pipeline(store, manifest, input_root, output, options, echo=None):
             | {"candidates": item["stats"]["candidates"]}
             for item in results
         ],
-        "provider_unavailable": breaker.tripped,
+        "provider_unavailable": breaker.reason == "provider_unavailable",
+        "provider_stop_reason": breaker.reason,
         "security_verdict": "not_adjudicated",
         "scope": "Candidates and advisory outcomes only; zero candidates is not a clean result",
     }

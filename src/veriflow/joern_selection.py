@@ -51,6 +51,8 @@ def scan_selected(
     skip_existing=False,
     *,
     advisory=None,
+    share_cpg=False,
+    heap_mb=2048,
 ):
     from veriflow.joern_pipeline import scan_run
     from veriflow.scan_advisory import AUTO_POLICY
@@ -83,6 +85,8 @@ def scan_selected(
                 advisory=None
                 if advisory is None
                 else advisory.for_profile(selected, profile, store),
+                share_cpg=share_cpg,
+                heap_mb=heap_mb,
             )
         except VeriFlowError as exc:
             result = {"status": "scope_error", "error": str(exc), "report_id": None}

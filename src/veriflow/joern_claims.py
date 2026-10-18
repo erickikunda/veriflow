@@ -145,6 +145,23 @@ def runtime_anchors(bundle, snippet, claim):
     return [(claim.line, claim.line)]
 
 
+def prepared_source(root, report):
+    """The source copy the native output names: the attempt's own, or its shared CPG copy.
+
+    A shared copy is found from its recorded key under this attempt's scans directory, not
+    from a recorded absolute path, so a moved state directory still resolves.
+    """
+    from veriflow.joern_cpg import source_for
+
+    shared = (report.get("prepared_input") or {}).get("shared_cpg")
+    if shared is None:
+        return root / "source"
+    path = source_for(root.parent, shared.get("key"))
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        raise VeriFlowError("unexpected_source_root")
+    return path
+
+
 def native_audit(
     root, report, manifest, tree, sarif, result, *, policy=POLICY, max_nodes=None, store=None
 ):
@@ -166,6 +183,7 @@ def native_audit(
             or report.get("query_sha256") != query_digest(policy, store)
         ):
             raise VeriFlowError("unsupported_native_profile")
+        source = prepared_source(root, report)
         native_path = root / "flows.json"
         if native_path.is_symlink():
             raise VeriFlowError("native_artifact_symlink")
@@ -193,7 +211,7 @@ def native_audit(
             ):
                 raise VeriFlowError("native_mapping_limit")
             raw, mapping = map_output(
-                doc, root / "source", [f for f in manifest.files if f.path.endswith(".cs")]
+                doc, source, [f for f in manifest.files if f.path.endswith(".cs")]
             )
             recorded = report.get("source_mapping", {})
             if any(recorded.get(k) != mapping[k] for k in ("validated_paths", "unsupported_paths")):
@@ -201,7 +219,7 @@ def native_audit(
             doc = decode_output(raw, language, rule)
             extra = {"repair_identity": identity, "span_version": span_version}
         regenerated = to_sarif(
-            raw, root / "source", manifest, language, rule, message_for(rule, language, store)
+            raw, source, manifest, language, rule, message_for(rule, language, store)
         )
         if regenerated != sarif:
             raise VeriFlowError("native_sarif_mismatch")
@@ -223,7 +241,7 @@ def native_audit(
         for step, node in enumerate(path):
             location = Path(node["file"])
             if location.is_absolute():
-                location = location.relative_to(root / "source")
+                location = location.relative_to(source)
             relative = location.as_posix()
             record = records[relative]
             if record.size_bytes > 1024 * 1024:

@@ -4,10 +4,13 @@ import os
 import re
 import stat
 
+from sqlalchemy import select
+
 from veriflow.domain import VeriFlowError
 from veriflow.persistence import CodeqlAttempt, ScanAttempt, Snapshot, exclusive_worker
 
-AREAS = {"artifacts": Snapshot, "codeql": CodeqlAttempt, "scans": ScanAttempt}
+AREAS = {"artifacts": Snapshot, "codeql": CodeqlAttempt, "scans": ScanAttempt, "scans/cpg": None}
+KEY = re.compile(r"[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -59,6 +62,11 @@ def storage_audit(store, max_entries=1000, max_nodes=100000):
     remaining = max_nodes
     # Hold the cooperative worker lock so active publication is not called an orphan.
     with exclusive_worker(store.root), store.transaction() as session:
+        # Shared CPG copies are read by the evidence gate of every attempt that names them.
+        cpg_keys = {
+            ((report.get("prepared_input") or {}).get("shared_cpg") or {}).get("key")
+            for report in session.scalars(select(ScanAttempt.report))
+        }
         for area, model in AREAS.items():
             root = store.root / area
             if root.is_symlink():
@@ -73,12 +81,18 @@ def storage_audit(store, max_entries=1000, max_nodes=100000):
                             issues.append({"area": area, "issue": "entry_limit"})
                             break
                         name = entry.name
-                        identity = (
-                            bool(re.fullmatch(r"[0-9a-f]{64}", name))
-                            if area == "artifacts"
-                            else bool(UUID.fullmatch(name))
+                        if area == "scans" and name == "cpg":
+                            continue  # listed per key as the scans/cpg area
+                        identity = bool(
+                            KEY.fullmatch(name)
+                            if area in {"artifacts", "scans/cpg"}
+                            else UUID.fullmatch(name)
                         )
-                        referenced = session.get(model, name) is not None if identity else False
+                        referenced = identity and (
+                            name in cpg_keys
+                            if model is None
+                            else session.get(model, name) is not None
+                        )
                         kind = (
                             "referenced"
                             if referenced

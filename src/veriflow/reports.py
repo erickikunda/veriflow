@@ -269,9 +269,7 @@ def projection(session, repo_id, run_id, attempt_id):
         "analysis_status": scan.get("status", "not_started"),
         "execution_complete": scan.get("execution_complete", False),
         "candidate_count": candidate_count,
-        "deterministic_candidate_count": scan.get(
-            "deterministic_candidate_count", candidate_count
-        ),
+        "deterministic_candidate_count": scan.get("deterministic_candidate_count", candidate_count),
         "llm_candidate_count": scan.get("llm_candidate_count", 0),
         "candidate_rows": len(rows),
         "operator_review_counts": dict(Counter(row["operator_review_state"] for row in rows)),
@@ -292,27 +290,15 @@ def projection(session, repo_id, run_id, attempt_id):
         "simulated_micro_usd": sum(
             c.charged_micro_usd for c in calls if c.result.get("simulated") is True
         )
-        + sum(
-            c.charged_micro_usd
-            for c in discovery_calls
-            if c.result.get("simulated") is True
-        ),
+        + sum(c.charged_micro_usd for c in discovery_calls if c.result.get("simulated") is True),
         "live_accounted_micro_usd": sum(
             c.charged_micro_usd for c in calls if c.result.get("simulated") is False
         )
-        + sum(
-            c.charged_micro_usd
-            for c in discovery_calls
-            if c.result.get("simulated") is False
-        ),
+        + sum(c.charged_micro_usd for c in discovery_calls if c.result.get("simulated") is False),
         "unknown_mode_micro_usd": sum(
             c.charged_micro_usd for c in calls if c.result.get("simulated") is None
         )
-        + sum(
-            c.charged_micro_usd
-            for c in discovery_calls
-            if c.result.get("simulated") is None
-        ),
+        + sum(c.charged_micro_usd for c in discovery_calls if c.result.get("simulated") is None),
         "cost_scope": "selected attempt only; accounted amounts are not provider invoices",
         "candidates": rows,
         "limitations": [

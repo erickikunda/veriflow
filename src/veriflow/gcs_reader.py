@@ -33,9 +33,7 @@ class GCSReader:
             try:
                 from google.cloud import storage
             except ImportError:
-                raise VeriFlowError(
-                    "Install TraceProof with the gcs optional dependency"
-                ) from None
+                raise VeriFlowError("Install TraceProof with the gcs optional dependency") from None
             self.factory = storage.Client
         # Lazy creation: input allowlists/identity checks occur before ADC or network work.
         self.client = self.factory()

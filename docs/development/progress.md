@@ -1,4 +1,43 @@
-# Implementation progress through Slice 164
+# Implementation progress through Slice 165
+
+## Slice 165 — CSV pipeline execution time (Phases 0–4)
+
+A 10-hour `run-pipeline-from-csv` run on OpenShift showed that the pipeline is fully
+sequential. The slice plans four phases: verify the snapshot once per stage instead of per
+candidate, one CPG per snapshot and language, concurrent triage, and overlapping scan and triage.
+Phase 0 is delivered and makes nothing faster: summaries now have `time_by_stage`, each triaged
+profile records bundle, triage-call and provider seconds, each Joern attempt records
+`stage_seconds`, and `veriflow pipeline-timing LOG` totals an existing `pipeline.log` copied
+from a pod. Phase 1 stops pipeline triage from re-hashing the full snapshot twice per
+candidate: a `verification_scope` checks it once before and once after each profile, and every
+quoted file is still hashed as it is read. On a local 200 MB, 20,000-file snapshot, 200 calls
+went from about 267 s to 4 s. Phase 3 adds `--triage-concurrency N` (default 1): all database
+work stays on one thread in fingerprint order, and up to N provider calls wait at the same time,
+outside the worker lock. An HTTP 429 is retried with backoff, then stored as `rate_limited`
+with no charge and sent again on the next run; it never trips the breaker. With a 0.5 s test
+adapter, 8 candidates went from 4.33 s to 0.67 s at N = 8. An adversarial review then found
+and fixed 13 problems, among them a breaker that a late answer reopened, a lasting 429 with no
+stop (now `provider_rate_limited`), a paid answer dropped on lock contention, early
+`budget_exhausted` in metered concurrent runs (now deferred), and 429 in LLM discovery stored
+as `unknown`. Phase 2 shares one prepared source copy and CPG per snapshot and language
+(`--share-cpg`, default on in the pipeline): one frontend build instead of one per profile,
+checked by digest before and after each use, and read by the evidence gate only from its
+recorded `scans/cpg/<key>/source`. `--joern-heap-mb` replaces the fixed 2 GB heap. Not yet run
+with real Joern. A second review then made the gate find the shared copy from its key, listed
+shared copies in `storage-audit`, checked a reused copy before any read, kept a referenced copy
+that lost its metadata, added a tool fingerprint to the key, and kept `provider_unavailable` for
+unknown outcomes only. A third review fix pass makes a shared copy that fails its check fall back
+to a private build (recorded as `shared_cpg_rejected`) instead of blocking every later scan,
+keeps a failed build's log, widens the tool fingerprint to the frontends and the JDK, stops a
+6-hour lock retry, and sizes the Ollama sidecar for parallel calls. See [Slice
+165](slice-165.md). Phase 4 adds `--overlap-scan-triage` (default off): a scan thread scans the
+profiles in plan order while the main thread discovers and triages each finished one. Anchors
+and triage order match a sequential run; with more than one language, discovery of a later
+language comes after earlier triage, so budget and cap outcomes can differ. The scan releases
+the worker lock to its own process only (a PID marker keeps other processes out) during Joern
+`prepare` and `analyze`, and writes nothing if it cannot take the lock back. Live discovery now
+calls the provider outside the lock, and an interrupt kills the running Joern stage. With
+fakes, 6.01 s fell to 4.15 s. Next a container run with `--share-cpg`, then the pod.
 
 ## Slice 164 — Unmetered LLM discovery without the output-token and timeout ceilings
 

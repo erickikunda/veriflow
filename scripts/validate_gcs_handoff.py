@@ -45,10 +45,7 @@ def main():
     parser.add_argument("--case", choices=["vulnerable", "fixed"], default="vulnerable")
     args = parser.parse_args()
     fixture = (
-        Path(__file__).resolve().parents[1]
-        / "tests/fixtures"
-        / FIXTURES[args.language]
-        / args.case
+        Path(__file__).resolve().parents[1] / "tests/fixtures" / FIXTURES[args.language] / args.case
     )
     expected_count = 1 if args.case == "vulnerable" else 0
     root = args.output.resolve()

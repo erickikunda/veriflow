@@ -39,7 +39,7 @@ def test_scope_failure_continues_other_languages_and_reports(monkeypatch):
     )
     calls = []
 
-    def fake(*args, advisory=None):
+    def fake(*args, advisory=None, **options):
         calls.append((args[2], args[8], args[9]))
         if args[2] == "csharp":
             raise VeriFlowError("C# requires repair")
@@ -77,7 +77,7 @@ def test_auto_advisory_binds_reviewed_policy_per_profile(monkeypatch):
     )
     bound = {}
 
-    def fake(*args, advisory=None):
+    def fake(*args, advisory=None, **options):
         bound[(args[2], args[9] or "default")] = advisory.review_policy
         return {"status": "incomplete", "report_id": None, "model_calls": 1}
 

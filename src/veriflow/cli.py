@@ -873,6 +873,18 @@ def run_pipeline_from_csv_command(
     check_connectivity: Annotated[
         bool, typer.Option(help="Probe live provider endpoints before any scan work")
     ] = True,
+    triage_concurrency: Annotated[
+        int, typer.Option(min=1, max=32, help="Provider triage calls in flight at one time")
+    ] = 1,
+    share_cpg: Annotated[
+        bool, typer.Option(help="Build one CPG per snapshot and language for all its profiles")
+    ] = True,
+    joern_heap_mb: Annotated[
+        int, typer.Option(min=1024, max=262144, help="Heap of each Joern JVM, in MB")
+    ] = 2048,
+    overlap_scan_triage: Annotated[
+        bool, typer.Option(help="Triage each profile while Joern scans the next one")
+    ] = False,
     envelope_config: Path | None = None,
     max_locations: Annotated[int | None, typer.Option(min=1, max=64)] = None,
     max_source_bytes: Annotated[int | None, typer.Option(min=1024, max=1048576)] = None,
@@ -942,6 +954,10 @@ def run_pipeline_from_csv_command(
             budget_micro_usd=budget_micro_usd,
             max_requests=max_requests,
             check_connectivity=check_connectivity,
+            triage_concurrency=triage_concurrency,
+            share_cpg=share_cpg,
+            joern_heap_mb=joern_heap_mb,
+            overlap_scan_triage=overlap_scan_triage,
         )
         target = output_dir or Path("work/pipeline") / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         outcome.update(run_pipeline(ctx.obj, manifest, input_root, target, options))
@@ -950,6 +966,18 @@ def run_pipeline_from_csv_command(
     perform(operation)
     if outcome.get("status") == "failed":
         raise typer.Exit(1)
+
+
+@app.command("pipeline-timing")
+def pipeline_timing_command(log: Path):
+    """Total the elapsed seconds of a pipeline.log by stage; reads only the log file."""
+    from veriflow.pipeline_timing import from_log
+
+    def operation():
+        with log.open(encoding="utf-8", errors="replace") as lines:
+            return from_log(lines)
+
+    perform(operation)
 
 
 @app.command("scan-import")

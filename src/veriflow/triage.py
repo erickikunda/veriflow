@@ -1,8 +1,9 @@
-"""Single-worker triage with durable reservations and conservative abstention."""
+"""Triage with durable reservations and abstention; only provider calls may run unlocked."""
 
 import hashlib
 import os
 import subprocess
+from dataclasses import dataclass
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -12,8 +13,22 @@ from veriflow.bundles import canonical, get_bundle
 from veriflow.claims import GATE_VERSION, assess_evidence, bundle_engine, requirements
 from veriflow.domain import VeriFlowError
 from veriflow.intake import now
-from veriflow.models import PROMPT_VERSION, Adapter, Decision, ModelConfig, request_body
-from veriflow.persistence import DiscoveryCall, Run, TriageBudget, TriageCall, exclusive_worker
+from veriflow.models import (
+    PROMPT_VERSION,
+    Adapter,
+    Decision,
+    ModelConfig,
+    RateLimited,
+    request_body,
+)
+from veriflow.persistence import (
+    DiscoveryCall,
+    Run,
+    TriageBudget,
+    TriageCall,
+    calls_may_be_in_flight,
+    exclusive_worker,
+)
 
 
 def cost_micro_usd(input_tokens, output_tokens, config):
@@ -83,6 +98,8 @@ def triage_report(store, run_id, offset=0, limit=100):
         discovery_total = session.scalar(
             select(func.count()).select_from(DiscoveryCall).where(DiscoveryCall.run_id == run_id)
         )
+        # The request cap leaves out HTTP 429 rows; the ledger counts the same way.
+        requests = counted_requests(session, run_id)
         return {
             "schema_version": "1",
             "run_id": run_id,
@@ -99,11 +116,9 @@ def triage_report(store, run_id, offset=0, limit=100):
             "verified_finding_count": None,
             "total": total,
             "discovery_call_count": discovery_total,
-            "request_count": total + discovery_total,
+            "request_count": requests,
             "max_requests": budget.max_requests if budget else None,
-            "remaining_requests": (
-                max(0, budget.max_requests - total - discovery_total) if budget else None
-            ),
+            "remaining_requests": max(0, budget.max_requests - requests) if budget else None,
             "offset": offset,
             "limit": limit,
             "calls": [
@@ -111,6 +126,28 @@ def triage_report(store, run_id, offset=0, limit=100):
                 for call in calls
             ],
         }
+
+
+# prepare_triage result: the budget is full only because of calls in flight; nothing stored.
+DEFERRED = object()
+
+
+@dataclass
+class PendingTriage:
+    """A reserved request whose provider call is not yet recorded; finish_triage closes it."""
+
+    identity: str
+    body: dict
+    bundle: dict
+    config: ModelConfig
+    review_policy: str | None
+    reservation: int
+    result: dict
+
+
+def check_key(key):
+    if not key.strip() or len(key) > 200:
+        raise VeriFlowError("Triage key must contain 1–200 characters")
 
 
 def triage(
@@ -124,210 +161,322 @@ def triage(
     unmetered=False,
     allow_degraded_evidence=False,
 ):
-    if not key.strip() or len(key) > 200:
-        raise VeriFlowError("Triage key must contain 1–200 characters")
+    check_key(key)
+    store.require_initialized()
+    # The worker lock covers the provider call, so no other worker can see this row running.
+    with exclusive_worker(store.root):
+        pending = _prepare(
+            store,
+            bundle_id,
+            config,
+            adapter,
+            key,
+            review_policy=review_policy,
+            unmetered=unmetered,
+            allow_degraded_evidence=allow_degraded_evidence,
+            sweep=True,
+            defer=False,
+        )
+        if not isinstance(pending, PendingTriage):
+            return pending
+        return _finish(store, pending, lambda: adapter.invoke(pending.body))
+
+
+def prepare_triage(
+    store,
+    bundle_id: str,
+    config: ModelConfig,
+    adapter: Adapter,
+    key: str,
+    *,
+    review_policy=None,
+    unmetered=False,
+    allow_degraded_evidence=False,
+    defer=False,
+):
+    """Reserve one request under the worker lock, for a provider call made without it.
+
+    Returns a final result when no provider call is due, otherwise a PendingTriage. It does not
+    mark running rows unknown, because they may be in flight; call mark_interrupted first.
+    With defer, a budget that only calls in flight fill returns DEFERRED and stores nothing.
+    """
+    check_key(key)
     store.require_initialized()
     with exclusive_worker(store.root):
-        bundle = get_bundle(store, bundle_id)
-        if bundle["classification"] not in config.allowed_classifications:
-            raise VeriFlowError("Bundle classification is not allowed by model policy")
-        if config.provider != "replay":
-            if not config.allow_source_transmission:
-                raise VeriFlowError("Live source transmission is disabled")
-            if config.provider in {"openai", "anthropic"} and not os.environ.get(
-                config.api_key_env
-            ):
-                raise VeriFlowError(
-                    "Set the configured API-key environment variable before live triage"
-                )
-        preflight = None
-        if review_policy is not None:
-            from veriflow.joern_claims import require_policy, review_preflight
-
-            require_policy(review_policy, store)
-            preflight = review_preflight(bundle, review_policy, store)
-        body = request_body(bundle, config, review_policy=review_policy, store=store)
-        # Preserve existing replay/cloud idempotency hashes when adding local-only settings.
-        policy_identity = config.model_dump(
-            exclude={"ollama_context_tokens"} if config.provider != "ollama" else set()
+        return _prepare(
+            store,
+            bundle_id,
+            config,
+            adapter,
+            key,
+            review_policy=review_policy,
+            unmetered=unmetered,
+            allow_degraded_evidence=allow_degraded_evidence,
+            sweep=False,
+            defer=defer,
         )
-        digest = hashlib.sha256(
-            canonical(
-                {
-                    "body": body,
-                    "config": policy_identity,
-                    "adapter": adapter.identity,
-                    "prompt_version": PROMPT_VERSION,
-                    "gate_version": GATE_VERSION,
-                    **(
-                        {"review_policy": review_policy, "review_preflight": preflight}
-                        if review_policy is not None
-                        else {}
-                    ),
-                }
+
+
+def finish_triage(store, pending, outcome, wait_seconds=0):
+    """Record a provider outcome under the worker lock; outcome returns the reply or raises.
+
+    The reply may already be charged, so a caller can wait_seconds for a busy lock.
+    """
+    with exclusive_worker(store.root, wait_seconds):
+        return _finish(store, pending, outcome)
+
+
+def mark_interrupted(store, run_id):
+    """Mark the run's running rows unknown, as after a crash; each keeps its reservation.
+
+    Only the holder of calls_in_flight, or a caller that knows no call is in flight, may call it.
+    """
+    store.require_initialized()
+    with exclusive_worker(store.root), store.transaction() as session:
+        return _sweep(session, run_id)
+
+
+def counted_requests(session, run_id):
+    """Triage and discovery requests of the run; an HTTP 429 was not processed and is left out."""
+    return session.scalar(
+        select(func.count())
+        .select_from(TriageCall)
+        .where(TriageCall.run_id == run_id, TriageCall.state != "rate_limited")
+    ) + session.scalar(
+        select(func.count())
+        .select_from(DiscoveryCall)
+        .where(DiscoveryCall.run_id == run_id, DiscoveryCall.state != "rate_limited")
+    )
+
+
+def _sweep(session, run_id):
+    swept = 0
+    for prior in session.scalars(
+        select(TriageCall).where(TriageCall.run_id == run_id, TriageCall.state == "running")
+    ):
+        prior.state = "unknown"
+        prior.result = {**prior.result, "reason": "interrupted; reservation retained"}
+        swept += 1
+    return swept
+
+
+def _prepare(
+    store,
+    bundle_id,
+    config,
+    adapter,
+    key,
+    *,
+    review_policy,
+    unmetered,
+    allow_degraded_evidence,
+    sweep,
+    defer,
+):
+    bundle = get_bundle(store, bundle_id)
+    if bundle["classification"] not in config.allowed_classifications:
+        raise VeriFlowError("Bundle classification is not allowed by model policy")
+    if config.provider != "replay":
+        if not config.allow_source_transmission:
+            raise VeriFlowError("Live source transmission is disabled")
+        if config.provider in {"openai", "anthropic"} and not os.environ.get(config.api_key_env):
+            raise VeriFlowError(
+                "Set the configured API-key environment variable before live triage"
             )
-        ).hexdigest()
-        # Deliberately conservative estimate; includes schema, prompt and framing allowance.
-        estimated_input = len(canonical(body)) + 4096
-        reservation = cost_micro_usd(estimated_input, config.max_output_tokens, config)
-        run_id = bundle["run_id"]
-        with store.transaction() as session:
-            for prior in session.scalars(
-                select(TriageCall).where(TriageCall.run_id == run_id, TriageCall.state == "running")
-            ):
-                prior.state = "unknown"
-                prior.result = {**prior.result, "reason": "interrupted; reservation retained"}
-            existing = session.scalar(
-                select(TriageCall).where(TriageCall.run_id == run_id, TriageCall.request_key == key)
-            )
-            if existing:
-                if existing.request_sha256 != digest:
-                    raise VeriFlowError("Triage key was already used for a different request")
-                return {
-                    **existing.result,
-                    "state": existing.state,
-                    "accounted_micro_usd": existing.charged_micro_usd,
-                }
-            budget = session.get(TriageBudget, run_id)
-            if budget is None and not unmetered:
-                raise VeriFlowError("Configure a run triage budget before requesting triage")
-            requests = session.scalar(
-                select(func.count()).select_from(TriageCall).where(TriageCall.run_id == run_id)
-            ) + session.scalar(
-                select(func.count())
-                .select_from(DiscoveryCall)
-                .where(DiscoveryCall.run_id == run_id)
-            )
-            if not unmetered and requests >= budget.max_requests:
-                raise VeriFlowError("Run triage request limit exhausted; no provider was invoked")
-            spent = session.scalar(
-                select(func.coalesce(func.sum(TriageCall.charged_micro_usd), 0)).where(
-                    TriageCall.run_id == run_id
-                )
-            ) + session.scalar(
-                select(func.coalesce(func.sum(DiscoveryCall.charged_micro_usd), 0)).where(
-                    DiscoveryCall.run_id == run_id
-                )
-            )
-            degraded = []
-            if bundle["status"] != "ready":
-                degraded.append("bundle_" + ";".join(bundle.get("gaps", []) or ["partial"]))
-            if not bundle["snippets"]:
-                degraded.append("no_snippets")
-            if preflight is not None and not preflight["passed"]:
-                degraded.append("preflight_" + preflight["status"])
-            unsupported = (
-                preflight is None
-                and not requirements(bundle["rule_id"], bundle_engine(bundle))["supported"]
-            )
-            state = "running"
-            if degraded and not allow_degraded_evidence:
-                state, reservation = "incomplete_evidence", 0
-            elif unsupported and not allow_degraded_evidence:
-                state, reservation = "unsupported_rule", 0
-            elif not unmetered and spent + reservation > budget.limit_micro_usd:
-                state, reservation = "budget_exhausted", 0
-            identity = str(uuid4())
-            result = {
-                "schema_version": "1",
-                "triage_id": identity,
-                "run_id": run_id,
-                "bundle_id": bundle_id,
-                "candidate_fingerprint": bundle["candidate_fingerprint"],
-                "request_sha256": digest,
+    preflight = None
+    if review_policy is not None:
+        from veriflow.joern_claims import require_policy, review_preflight
+
+        require_policy(review_policy, store)
+        preflight = review_preflight(bundle, review_policy, store)
+    body = request_body(bundle, config, review_policy=review_policy, store=store)
+    # Preserve existing replay/cloud idempotency hashes when adding local-only settings.
+    policy_identity = config.model_dump(
+        exclude={"ollama_context_tokens"} if config.provider != "ollama" else set()
+    )
+    digest = hashlib.sha256(
+        canonical(
+            {
+                "body": body,
+                "config": policy_identity,
+                "adapter": adapter.identity,
                 "prompt_version": PROMPT_VERSION,
                 "gate_version": GATE_VERSION,
-                "provider": config.provider,
-                "model": config.model,
-                "created_at": now(),
-                "input_micro_usd_per_1k": config.input_micro_usd_per_1k,
-                "output_micro_usd_per_1k": config.output_micro_usd_per_1k,
-                "max_output_tokens": config.max_output_tokens,
-                "classification": bundle["classification"],
-                "config_sha256": hashlib.sha256(canonical(policy_identity)).hexdigest(),
-                "adapter_identity": adapter.identity,
-                "simulated": config.provider == "replay",
-                "reserved_micro_usd": reservation,
-                "estimated_input_tokens": estimated_input,
-                "usage": None,
-                "decision": None,
-                "disposition": "abstain",
-                "verified": False,
-                "evidence_degraded": sorted(degraded),
-                "unsupported_rule_accepted": bool(unsupported and allow_degraded_evidence),
-                "metered": not unmetered,
+                **(
+                    {"review_policy": review_policy, "review_preflight": preflight}
+                    if review_policy is not None
+                    else {}
+                ),
             }
-            if review_policy is not None:
-                result.update(
-                    review_policy=review_policy,
-                    engine_id=bundle_engine(bundle),
-                    review_preflight=preflight,
-                )
-            session.add(
-                TriageCall(
-                    id=identity,
-                    run_id=run_id,
-                    bundle_id=bundle_id,
-                    request_key=key,
-                    request_sha256=digest,
-                    state=state,
-                    created_at=result["created_at"],
-                    charged_micro_usd=reservation,
-                    result=result,
-                )
+        )
+    ).hexdigest()
+    # Deliberately conservative estimate; includes schema, prompt and framing allowance.
+    estimated_input = len(canonical(body)) + 4096
+    reservation = cost_micro_usd(estimated_input, config.max_output_tokens, config)
+    run_id = bundle["run_id"]
+    with store.transaction() as session:
+        # A pipeline with calls in flight owns its running rows; they are not interrupted.
+        if sweep and not calls_may_be_in_flight(store.root):
+            _sweep(session, run_id)
+        existing = session.scalar(
+            select(TriageCall).where(TriageCall.run_id == run_id, TriageCall.request_key == key)
+        )
+        if existing:
+            if existing.request_sha256 != digest:
+                raise VeriFlowError("Triage key was already used for a different request")
+            return {
+                **existing.result,
+                "state": existing.state,
+                "accounted_micro_usd": existing.charged_micro_usd,
+            }
+        budget = session.get(TriageBudget, run_id)
+        if budget is None and not unmetered:
+            raise VeriFlowError("Configure a run triage budget before requesting triage")
+        requests = counted_requests(session, run_id)
+        if not unmetered and requests >= budget.max_requests:
+            raise VeriFlowError("Run triage request limit exhausted; no provider was invoked")
+        spent = session.scalar(
+            select(func.coalesce(func.sum(TriageCall.charged_micro_usd), 0)).where(
+                TriageCall.run_id == run_id
             )
-        if state != "running":
-            return {**result, "state": state, "accounted_micro_usd": 0}
-        charged = reservation
-        try:
-            reply = adapter.invoke(body)
-            state = reply.status
-            if reply.usage is not None:
-                charged = cost_micro_usd(
-                    reply.usage.input_tokens, reply.usage.output_tokens, config
-                )
-                result["usage"] = reply.usage.model_dump()
-            if reply.status == "completed" and reply.decision is not None:
-                decision = Decision.model_validate(reply.decision.model_dump())
-                allowed = {snippet["id"] for snippet in bundle["snippets"]}
-                if not set(decision.evidence_ids).issubset(allowed) or (
-                    decision.verdict != "abstain" and not decision.evidence_ids
-                ):
-                    state = "invalid_citations"
-                elif not decision.rationale.strip() or (
-                    decision.verdict == "likely_false_positive"
-                    and not decision.counterevidence.strip()
-                ):
-                    state = "invalid_rationale"
-                else:
-                    result.update(decision=decision.model_dump(), disposition=decision.verdict)
-                    if review_policy is not None:
-                        from veriflow.joern_claims import assess_review_evidence
+        ) + session.scalar(
+            select(func.coalesce(func.sum(DiscoveryCall.charged_micro_usd), 0)).where(
+                DiscoveryCall.run_id == run_id
+            )
+        )
+        degraded = []
+        if bundle["status"] != "ready":
+            degraded.append("bundle_" + ";".join(bundle.get("gaps", []) or ["partial"]))
+        if not bundle["snippets"]:
+            degraded.append("no_snippets")
+        if preflight is not None and not preflight["passed"]:
+            degraded.append("preflight_" + preflight["status"])
+        unsupported = (
+            preflight is None
+            and not requirements(bundle["rule_id"], bundle_engine(bundle))["supported"]
+        )
+        state = "running"
+        if degraded and not allow_degraded_evidence:
+            state, reservation = "incomplete_evidence", 0
+        elif unsupported and not allow_degraded_evidence:
+            state, reservation = "unsupported_rule", 0
+        elif not unmetered and spent + reservation > budget.limit_micro_usd:
+            # Calls in flight hold full reservations; decide again once their charges are known.
+            if defer and session.scalar(
+                select(func.count())
+                .select_from(TriageCall)
+                .where(TriageCall.run_id == run_id, TriageCall.state == "running")
+            ):
+                return DEFERRED
+            state, reservation = "budget_exhausted", 0
+        identity = str(uuid4())
+        result = {
+            "schema_version": "1",
+            "triage_id": identity,
+            "run_id": run_id,
+            "bundle_id": bundle_id,
+            "candidate_fingerprint": bundle["candidate_fingerprint"],
+            "request_sha256": digest,
+            "prompt_version": PROMPT_VERSION,
+            "gate_version": GATE_VERSION,
+            "provider": config.provider,
+            "model": config.model,
+            "created_at": now(),
+            "input_micro_usd_per_1k": config.input_micro_usd_per_1k,
+            "output_micro_usd_per_1k": config.output_micro_usd_per_1k,
+            "max_output_tokens": config.max_output_tokens,
+            "classification": bundle["classification"],
+            "config_sha256": hashlib.sha256(canonical(policy_identity)).hexdigest(),
+            "adapter_identity": adapter.identity,
+            "simulated": config.provider == "replay",
+            "reserved_micro_usd": reservation,
+            "estimated_input_tokens": estimated_input,
+            "usage": None,
+            "decision": None,
+            "disposition": "abstain",
+            "verified": False,
+            "evidence_degraded": sorted(degraded),
+            "unsupported_rule_accepted": bool(unsupported and allow_degraded_evidence),
+            "metered": not unmetered,
+        }
+        if review_policy is not None:
+            result.update(
+                review_policy=review_policy,
+                engine_id=bundle_engine(bundle),
+                review_preflight=preflight,
+            )
+        session.add(
+            TriageCall(
+                id=identity,
+                run_id=run_id,
+                bundle_id=bundle_id,
+                request_key=key,
+                request_sha256=digest,
+                state=state,
+                created_at=result["created_at"],
+                charged_micro_usd=reservation,
+                result=result,
+            )
+        )
+    if state != "running":
+        return {**result, "state": state, "accounted_micro_usd": 0}
+    return PendingTriage(identity, body, bundle, config, review_policy, reservation, result)
 
-                        gate = assess_review_evidence(bundle, decision, review_policy, store)
-                    else:
-                        gate = assess_evidence(bundle, decision)
-                    result["evidence_gate"] = gate
-                    if decision.verdict != "abstain" and not gate["passed"]:
-                        # Keep the model's rationale for an operator; never treat it as verified.
-                        state = "evidence_rejected"
-                        result["disposition"] = "abstain"
-                    if result["evidence_degraded"] and decision.verdict != "abstain":
-                        state = "advisory_unverified"
-                        result["disposition"] = "abstain"
-            elif reply.status == "completed":
-                state = "invalid_output"
-            if charged > reservation:
-                state = "reservation_exceeded"
-                result["disposition"] = "abstain"
-            if reply.usage is None:
-                result["accounting_note"] = "Usage missing; full reservation retained"
-        except (ValidationError, ValueError, TypeError, KeyError, AttributeError):
+
+def _finish(store, pending, outcome):
+    identity, bundle, config = pending.identity, pending.bundle, pending.config
+    review_policy, reservation, result = pending.review_policy, pending.reservation, pending.result
+    charged = reservation
+    try:
+        reply = outcome()
+        state = reply.status
+        if reply.usage is not None:
+            charged = cost_micro_usd(reply.usage.input_tokens, reply.usage.output_tokens, config)
+            result["usage"] = reply.usage.model_dump()
+        if reply.status == "completed" and reply.decision is not None:
+            decision = Decision.model_validate(reply.decision.model_dump())
+            allowed = {snippet["id"] for snippet in bundle["snippets"]}
+            if not set(decision.evidence_ids).issubset(allowed) or (
+                decision.verdict != "abstain" and not decision.evidence_ids
+            ):
+                state = "invalid_citations"
+            elif not decision.rationale.strip() or (
+                decision.verdict == "likely_false_positive" and not decision.counterevidence.strip()
+            ):
+                state = "invalid_rationale"
+            else:
+                result.update(decision=decision.model_dump(), disposition=decision.verdict)
+                if review_policy is not None:
+                    from veriflow.joern_claims import assess_review_evidence
+
+                    gate = assess_review_evidence(bundle, decision, review_policy, store)
+                else:
+                    gate = assess_evidence(bundle, decision)
+                result["evidence_gate"] = gate
+                if decision.verdict != "abstain" and not gate["passed"]:
+                    # Keep the model's rationale for an operator; never treat it as verified.
+                    state = "evidence_rejected"
+                    result["disposition"] = "abstain"
+                if result["evidence_degraded"] and decision.verdict != "abstain":
+                    state = "advisory_unverified"
+                    result["disposition"] = "abstain"
+        elif reply.status == "completed":
             state = "invalid_output"
-        except (OSError, VeriFlowError, subprocess.SubprocessError):
-            # Includes timeouts and ambiguous transport errors; do not retry or release.
-            state = "unknown"
-        with store.transaction() as session:
-            call = session.get(TriageCall, identity)
-            call.state, call.charged_micro_usd, call.result = state, charged, result
-        return {**result, "state": state, "accounted_micro_usd": charged}
+        if charged > reservation:
+            state = "reservation_exceeded"
+            result["disposition"] = "abstain"
+        if reply.usage is None:
+            result["accounting_note"] = "Usage missing; full reservation retained"
+    except RateLimited:
+        # HTTP 429 means the provider did not process the request: nothing to charge.
+        state, charged = "rate_limited", 0
+        result["accounting_note"] = "Provider answered HTTP 429; reservation released"
+    except (ValidationError, ValueError, TypeError, KeyError, AttributeError):
+        state = "invalid_output"
+    except (OSError, VeriFlowError, subprocess.SubprocessError):
+        # Includes timeouts and ambiguous transport errors; do not retry or release.
+        state = "unknown"
+    with store.transaction() as session:
+        call = session.get(TriageCall, identity)
+        call.state, call.charged_micro_usd, call.result = state, charged, result
+    return {**result, "state": state, "accounted_micro_usd": charged}

@@ -26,13 +26,16 @@ def tools(tmp_path, monkeypatch):
     (home / "lib" / f"io.joern.joern-cli-{joern.VERSION}.jar").touch()
 
     def fake_stage(command, root, name, timeout, **kwargs):
+        if name == "prepare":
+            Path(command[command.index("--output") + 1]).write_bytes(b"synthetic cpg")
         if name != "analyze":
             return
         rule = re.search(r'"rule_id" -> "([^"]+)"', (root / "query.sc").read_text()).group(1)
-        files = sorted(
-            p.relative_to(root / "source").as_posix() for p in (root / "source").rglob("*.go")
-        )
-        vulnerable = [f for f in files if "VULNERABLE" in (root / "source" / f).read_text()]
+        # The prepared source sits next to the CPG: in the attempt, or in the shared CPG copy.
+        cpg = next(part.split("=", 1)[1] for part in command if part.startswith("cpgFile="))
+        source = Path(cpg).parent / "source"
+        files = sorted(p.relative_to(source).as_posix() for p in source.rglob("*.go"))
+        vulnerable = [f for f in files if "VULNERABLE" in (source / f).read_text()]
         paths = [[{"file": f, "line": 1, "code": "x"}] for f in vulnerable]
         (root / "flows.json").write_text(
             json.dumps(
@@ -393,6 +396,8 @@ def gated_tools(tmp_path, monkeypatch):
     (home / "lib" / f"io.joern.joern-cli-{joern.VERSION}.jar").touch()
 
     def fake_stage(command, root, name, timeout, **kwargs):
+        if name == "prepare":
+            Path(command[command.index("--output") + 1]).write_bytes(b"synthetic cpg")
         if name != "analyze":
             return
         rule = re.search(r'"rule_id" -> "([^"]+)"', (root / "query.sc").read_text()).group(1)

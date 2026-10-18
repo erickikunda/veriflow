@@ -554,6 +554,8 @@ Unpack archives in a fresh directory with limits on compressed bytes, expanded b
 
 Copy from the read-only intake PVC into an isolated snapshot; never scan a directory while another producer can mutate it. Publish only after digest and manifest completion. Store original bytes, normalized file inventory, omission reasons, and immutable source references under the applicable retention policy.
 
+Every read re-checks the captured snapshot. A full check hashes the archive and every file; each reader also hashes the files it quotes against the manifest. Since Slice 165, CSV pipeline triage makes the full check once before and once after each profile (`verification_scope`) instead of twice per candidate. A change to a quoted file still fails that bundle at once; a change to any other file fails the profile's triage at the end. Scans and other commands still make the full check on every call. With `--share-cpg`, the profiles of one snapshot and language read one prepared source copy and CPG under `scans/cpg/<key>/`; each attempt checks the CPG digest and every prepared file before and after use, and the evidence gate reads native paths only from that recorded, key-matched directory.
+
 For archives without VCS, provide access-controlled source views addressed by snapshot digest, file path and line range. Links must preserve the analyzed revision and enforce the same repository access checks as findings.
 
 ### GCS Archive handling
@@ -831,7 +833,7 @@ Backpressure should limit admission when artifact storage, database latency or d
 
 ## 13. Durable state, scheduling and failure recovery
 
-**Production target below.** The POC uses SQLite, local worker exclusion, bounded sequential execution and durable artifacts. PostgreSQL leases/fencing, distributed reservations, Redis coordination and outbox recovery at fleet scale are not qualified implementations.
+**Production target below.** The POC uses SQLite, local worker exclusion, bounded sequential execution and durable artifacts. The one exception is CSV pipeline triage (Slice 165): one process still makes every database write in order, and only up to `--triage-concurrency` provider calls wait at the same time, outside the worker lock. The pipeline then holds `inflight.lock`, so another local command does not treat those calls as interrupted, and a finished call waits for the worker lock instead of dropping an answer that may be charged. With `--overlap-scan-triage`, one scan thread also runs beside triage in that process: it releases the worker lock to that process only, and only while Joern `prepare` and `analyze` run (a marker lock that names the process keeps other processes out), and checks everything they produced before it writes; the main thread keeps every budget and triage decision, and both wait for the lock instead of failing. Live LLM discovery, like triage, now makes its provider call outside the worker lock, after its reservation is recorded. PostgreSQL leases/fencing, distributed reservations, Redis coordination and outbox recovery at fleet scale are not qualified implementations.
 
 ### Data model
 

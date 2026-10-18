@@ -1,5 +1,7 @@
 """Explicit bounded advisory options for the Joern main workflow."""
 
+import threading
+import time
 from dataclasses import dataclass, replace
 
 from veriflow.domain import VeriFlowError
@@ -66,10 +68,18 @@ class CountingAdapter:
         self.delegate = delegate
         self.identity = delegate.identity
         self.calls = 0
+        self.seconds = 0.0
+        self.lock = threading.Lock()
 
     def invoke(self, body):
-        self.calls += 1
-        return self.delegate.invoke(body)
+        with self.lock:
+            self.calls += 1
+        started = time.monotonic()
+        try:
+            return self.delegate.invoke(body)
+        finally:
+            with self.lock:
+                self.seconds += time.monotonic() - started
 
 
 def run_advisory(store, repo_id, attempt_id, options):

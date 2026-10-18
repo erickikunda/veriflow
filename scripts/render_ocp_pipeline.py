@@ -90,6 +90,11 @@ def bundle(
     force_reimport=False,
     retry_unknown=False,
     profile_mode="trusted-directory",
+    triage_concurrency=1,
+    joern_heap_mb=2048,
+    share_cpg=True,
+    ollama_memory_gi=None,
+    overlap_scan_triage=False,
 ):
     pvcs = {"input": input_pvc, "reports": reports_pvc, "state": state_pvc}
     if provider == "ollama" and ollama_models_pvc:
@@ -101,6 +106,21 @@ def bundle(
         raise ValueError("Unsupported architecture or deadline")
     if profile_mode not in {"trusted-directory", "approved"}:
         raise ValueError("Profile mode must be trusted-directory or approved")
+    if type(triage_concurrency) is not int or not 1 <= triage_concurrency <= 32:
+        raise ValueError("Triage concurrency must be between 1 and 32")
+    if type(joern_heap_mb) is not int or not 1024 <= joern_heap_mb <= 262144:
+        raise ValueError("Joern heap must be between 1024 and 262144 MB")
+    if provider == "ollama":
+        if ollama_memory_gi is None and triage_concurrency > 4:
+            # Each parallel slot holds its own context cache, so the default 24 Gi may not do.
+            raise ValueError("Over 4 parallel Ollama calls needs an explicit --ollama-memory-gi")
+        if ollama_memory_gi is not None and (
+            type(ollama_memory_gi) is not int or not 8 <= ollama_memory_gi <= 1024
+        ):
+            raise ValueError("Ollama memory must be between 8 and 1024 GiB")
+    ollama_memory = ollama_memory_gi or 24
+    # One Joern JVM runs at a time; it needs about half its heap again outside the heap.
+    memory_limit = max(8, -(-joern_heap_mb * 3 // 2048) + 2)
     # Runtime profiles live on the state PVC at /state/profiles unless approved mode is set.
     env = [{"name": "VERIFLOW_PROFILE_MODE", "value": profile_mode}]
     if provider in {"anthropic", "openai"}:
@@ -137,6 +157,10 @@ def bundle(
     args += ["--force-reimport"] if force_reimport else []
     args += ["--retry-unknown"] if retry_unknown else []
     args += ["--llm-discovery"] if llm_discovery else []
+    args += ["--triage-concurrency", str(triage_concurrency)] if triage_concurrency > 1 else []
+    args += ["--joern-heap-mb", str(joern_heap_mb)] if joern_heap_mb != 2048 else []
+    args += [] if share_cpg else ["--no-share-cpg"]
+    args += ["--overlap-scan-triage"] if overlap_scan_triage else []
     labels = {"app.kubernetes.io/name": "veriflow-pipeline", "veriflow-job": name}
     metadata = {"name": name, "namespace": namespace}
     volumes = [
@@ -166,6 +190,9 @@ def bundle(
                     {"name": "OLLAMA_HOST", "value": f"127.0.0.1:{OLLAMA_PORT}"},
                     {"name": "OLLAMA_MODELS", "value": "/models"},
                     {"name": "HOME", "value": "/home/ollama"},
+                    # Without it Ollama queues concurrent calls, and the queue time counts
+                    # toward each call's timeout, which is stored as unknown.
+                    {"name": "OLLAMA_NUM_PARALLEL", "value": str(triage_concurrency)},
                 ],
                 # Kubelet probes from the node; only an exec probe reaches the pod loopback.
                 "startupProbe": {
@@ -175,8 +202,8 @@ def bundle(
                 },
                 "securityContext": _restricted(),
                 "resources": {
-                    "requests": {"cpu": "4", "memory": "12Gi"},
-                    "limits": {"cpu": "8", "memory": "24Gi"},
+                    "requests": {"cpu": "4", "memory": f"{ollama_memory // 2}Gi"},
+                    "limits": {"cpu": "8", "memory": f"{ollama_memory}Gi"},
                 },
                 "volumeMounts": [
                     {"name": "models", "mountPath": "/models", "readOnly": True},
@@ -201,8 +228,16 @@ def bundle(
                 "env": env,
                 "securityContext": _restricted(),
                 "resources": {
-                    "requests": {"cpu": "2", "memory": "6Gi", "ephemeral-storage": "2Gi"},
-                    "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "8Gi"},
+                    "requests": {
+                        "cpu": "2",
+                        "memory": f"{memory_limit - 2}Gi",
+                        "ephemeral-storage": "2Gi",
+                    },
+                    "limits": {
+                        "cpu": "4",
+                        "memory": f"{memory_limit}Gi",
+                        "ephemeral-storage": "8Gi",
+                    },
                 },
                 "volumeMounts": [
                     {"name": "input", "mountPath": "/input", "readOnly": True},
@@ -284,6 +319,11 @@ def main():
     parser.add_argument("--llm-discovery", action="store_true")
     parser.add_argument("--force-reimport", action="store_true")
     parser.add_argument("--retry-unknown", action="store_true")
+    parser.add_argument("--triage-concurrency", type=int, default=1)
+    parser.add_argument("--joern-heap-mb", type=int, default=2048)
+    parser.add_argument("--ollama-memory-gi", type=int)
+    parser.add_argument("--overlap-scan-triage", action="store_true")
+    parser.add_argument("--no-share-cpg", dest="share_cpg", action="store_false")
     parser.add_argument(
         "--profile-mode", choices=["trusted-directory", "approved"], default="trusted-directory"
     )
@@ -312,6 +352,11 @@ def main():
         force_reimport=args.force_reimport,
         retry_unknown=args.retry_unknown,
         profile_mode=args.profile_mode,
+        triage_concurrency=args.triage_concurrency,
+        joern_heap_mb=args.joern_heap_mb,
+        ollama_memory_gi=args.ollama_memory_gi,
+        overlap_scan_triage=args.overlap_scan_triage,
+        share_cpg=args.share_cpg,
     )
     with args.output.open("x") as target:
         json.dump(data, target, indent=2)

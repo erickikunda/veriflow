@@ -660,3 +660,33 @@ def anthropic_config_json():
         input_micro_usd_per_1k=1000,
         output_micro_usd_per_1k=2000,
     ).model_dump_json()
+
+
+def test_live_discovery_call_runs_without_the_worker_lock(
+    store, evidence_fixture, tmp_path, monkeypatch
+):
+    from veriflow.persistence import exclusive_worker
+
+    run_id, attempt_id, _, _, _, response_doc = documents(store, evidence_fixture, tmp_path)
+    options = load_options(True, None, "free", 8, anthropic_config(tmp_path))
+    set_budget(store, run_id, 10**9, max_requests=5)
+    free = []
+
+    def fake(config, body, limit=None, timeout=None):
+        # A scan paused for Joern must be able to take the lock back during this call.
+        with exclusive_worker(store.root):
+            free.append(True)
+        return DiscoveryReply(
+            status="completed",
+            response=DiscoveryResponse.model_validate(response_doc),
+            usage=Usage(input_tokens=100, output_tokens=10),
+        )
+
+    monkeypatch.setenv("TRACEPROOF_ANTHROPIC_API_KEY", "test-secret")
+    monkeypatch.setattr(llm_discovery, "invoke_live", fake)
+    result = run_hybrid_discovery(store, attempt_id, options)
+    assert free == [True]
+    assert result["state"] == "completed" and result["candidate_rows_created"] == 1
+    with store.transaction() as session:
+        (call,) = session.scalars(select(DiscoveryCall)).all()
+        assert call.state == "completed" and call.result["candidate_rows_created"] == 1

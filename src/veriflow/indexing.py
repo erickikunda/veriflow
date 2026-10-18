@@ -5,6 +5,8 @@ import json
 import subprocess
 import sys
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -17,6 +19,8 @@ from veriflow.python_parser import MAX_BYTES
 VERSION = (
     f"python-ast-v2-py{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 )
+# Snapshots fully verified in the current verification_scope, by (state root, snapshot id).
+_scope = ContextVar("verification_scope", default=None)
 
 
 def snapshot_for_run(store, run_id):
@@ -28,11 +32,41 @@ def snapshot_for_run(store, run_id):
         return run, snapshot
 
 
+@contextmanager
+def verification_scope():
+    """Verify each snapshot fully on first use and again on normal exit, not on every call.
+
+    Inside the scope, a reader must still hash each source file it reads against the manifest;
+    the scope only skips the repeated whole-snapshot check between the two full checks.
+    A nested scope uses the outer one. The scope does not pass to new threads.
+    """
+    if _scope.get() is not None:
+        yield
+        return
+    verified = {}
+    token = _scope.set(verified)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+    for (root, snapshot_id), (manifest, _) in verified.items():
+        if ArtifactStore(root).verify(snapshot_id) != manifest:
+            raise VeriFlowError("Snapshot changed during a verification scope")
+
+
 def verified_source(store, run_id):
     run, snapshot = snapshot_for_run(store, run_id)
     artifacts = ArtifactStore(store.root)
-    manifest = artifacts.verify(snapshot.id)
-    if manifest.model_dump(mode="json") != snapshot.manifest:
+    verified = _scope.get()
+    key = (store.root, snapshot.id)
+    if verified is not None and key in verified:
+        manifest, dumped = verified[key]
+    else:
+        manifest = artifacts.verify(snapshot.id)
+        dumped = manifest.model_dump(mode="json")
+        if verified is not None:
+            verified[key] = manifest, dumped
+    if dumped != snapshot.manifest:
         raise VeriFlowError("Snapshot manifest differs from its admitted database record")
     return run, manifest, artifacts.path(snapshot.id) / "tree"
 

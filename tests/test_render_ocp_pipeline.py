@@ -88,3 +88,68 @@ def test_ollama_runs_as_loopback_sidecar_without_egress():
 def test_rejects_unsafe_or_incomplete_inputs(provider, kwargs, message):
     with pytest.raises(ValueError, match=message):
         render(provider, **kwargs)
+
+
+def test_triage_concurrency_is_passed_only_when_above_one():
+    def args(**kwargs):
+        data = items(render("ollama", ollama_image=OLLAMA, ollama_models_pvc="models", **kwargs))
+        return data["Job"]["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    assert "--triage-concurrency" not in args()
+    assert args(triage_concurrency=4)[-2:] == ["--triage-concurrency", "4"]
+    for value in (0, 33, "8"):
+        with pytest.raises(ValueError, match="Triage concurrency"):
+            args(triage_concurrency=value)
+
+
+def test_ollama_sidecar_serves_as_many_calls_as_triage_sends():
+    def sidecar_env(**kwargs):
+        data = items(render("ollama", ollama_image=OLLAMA, ollama_models_pvc="models", **kwargs))
+        return data["Job"]["spec"]["template"]["spec"]["initContainers"][0]["env"]
+
+    assert {"name": "OLLAMA_NUM_PARALLEL", "value": "1"} in sidecar_env()
+    assert {"name": "OLLAMA_NUM_PARALLEL", "value": "4"} in sidecar_env(triage_concurrency=4)
+
+
+def test_joern_heap_raises_the_pipeline_memory_and_is_passed_through():
+    def pipeline(**kwargs):
+        data = items(render("ollama", ollama_image=OLLAMA, ollama_models_pvc="models", **kwargs))
+        return data["Job"]["spec"]["template"]["spec"]["containers"][0]
+
+    default = pipeline()
+    assert default["resources"]["limits"]["memory"] == "8Gi"
+    assert default["resources"]["requests"]["memory"] == "6Gi"
+    assert "--joern-heap-mb" not in default["args"] and "--no-share-cpg" not in default["args"]
+    large = pipeline(joern_heap_mb=8192, share_cpg=False)
+    assert large["resources"]["limits"]["memory"] == "14Gi"
+    assert large["resources"]["requests"]["memory"] == "12Gi"
+    assert large["args"][-3:] == ["--joern-heap-mb", "8192", "--no-share-cpg"]
+    for value in (1023, 262145, "8192"):
+        with pytest.raises(ValueError, match="Joern heap"):
+            pipeline(joern_heap_mb=value)
+
+
+def test_ollama_parallel_above_four_needs_explicit_memory():
+    def sidecar(**kwargs):
+        data = items(render("ollama", ollama_image=OLLAMA, ollama_models_pvc="models", **kwargs))
+        return data["Job"]["spec"]["template"]["spec"]["initContainers"][0]
+
+    with pytest.raises(ValueError, match="ollama-memory-gi"):
+        sidecar(triage_concurrency=8)
+    wide = sidecar(triage_concurrency=8, ollama_memory_gi=64)
+    assert wide["resources"]["limits"]["memory"] == "64Gi"
+    assert wide["resources"]["requests"]["memory"] == "32Gi"
+    assert {"name": "OLLAMA_NUM_PARALLEL", "value": "8"} in wide["env"]
+    assert sidecar()["resources"]["limits"]["memory"] == "24Gi"
+    for value in (7, 1025, "64"):
+        with pytest.raises(ValueError, match="Ollama memory"):
+            sidecar(ollama_memory_gi=value)
+
+
+def test_overlap_scan_triage_passes_through_only_when_set():
+    def args(**kwargs):
+        data = items(render("ollama", ollama_image=OLLAMA, ollama_models_pvc="models", **kwargs))
+        return data["Job"]["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    assert "--overlap-scan-triage" not in args()
+    assert args(overlap_scan_triage=True)[-1] == "--overlap-scan-triage"

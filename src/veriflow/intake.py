@@ -65,9 +65,7 @@ def submit(store: Store, csv_path: Path, input_root: Path, key: str) -> str:
             existing = session.scalar(select(ImportBatch).where(ImportBatch.idempotency_key == key))
             if existing is not None:
                 if existing.request_sha256 != request_hash:
-                    raise VeriFlowError(
-                        "Idempotency key was already used for a different request"
-                    )
+                    raise VeriFlowError("Idempotency key was already used for a different request")
                 return existing.id
             batch = ImportBatch(
                 id=str(uuid4()),

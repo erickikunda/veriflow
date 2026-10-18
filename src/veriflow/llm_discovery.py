@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -18,12 +20,15 @@ from veriflow.domain import Digest, VeriFlowError
 from veriflow.indexing import verified_source
 from veriflow.intake import now
 from veriflow.models import (
+    RATE_LIMITED_EXIT,
     ModelConfig,
+    RateLimited,
     Usage,
     anthropic_schema,
     live_adapter,
     ollama_schema,
     read_config,
+    retry_rate_limited,
 )
 from veriflow.persistence import (
     Candidate,
@@ -38,10 +43,13 @@ SCHEMA_VERSION = "1"
 PROMPT_VERSION = "llm-discovery-1"
 MAX_PACKET_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 128 * 1024
+sleep = time.sleep
 # Unmetered discovery may ask for more output than ModelConfig allows; this stays a hard cap.
 MAX_UNMETERED_OUTPUT_TOKENS = 128_000
 MAX_UNMETERED_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_UNMETERED_TIMEOUT_SECONDS = 600
+# A finished call may already be charged, so recording it waits for the worker lock.
+FINISH_LOCK_WAIT = 3600
 MAX_DISCOVERY_FILE_BYTES = 1024 * 1024
 DISCOVERY_SUFFIXES = {
     "python": (".py",),
@@ -473,6 +481,8 @@ def invoke_live(config, body, max_response_bytes=MAX_RESPONSE_BYTES, timeout_sec
         timeout=timeout + 3,
         check=False,
     )
+    if child.returncode == RATE_LIMITED_EXIT:
+        raise RateLimited("Provider rate limit reached; the request was not processed")
     if child.returncode:
         raise VeriFlowError("Provider request failed; charge may be unknown")
     try:
@@ -804,7 +814,7 @@ def _record_live(
     max_output_tokens=None,
     timeout_seconds=None,
 ):
-    from veriflow.triage import cost_micro_usd
+    from veriflow.triage import cost_micro_usd, counted_requests
 
     if not request_key.strip() or len(request_key) > 200:
         raise VeriFlowError("Discovery key must contain 1-200 characters")
@@ -881,15 +891,7 @@ def _record_live(
             budget = session.get(TriageBudget, attempt.run_id)
             if budget is None and not unmetered:
                 raise VeriFlowError("Configure a run triage budget before live LLM discovery")
-            requests = session.scalar(
-                select(func.count())
-                .select_from(TriageCall)
-                .where(TriageCall.run_id == attempt.run_id)
-            ) + session.scalar(
-                select(func.count())
-                .select_from(DiscoveryCall)
-                .where(DiscoveryCall.run_id == attempt.run_id)
-            )
+            requests = counted_requests(session, attempt.run_id)
             spent = session.scalar(
                 select(func.coalesce(func.sum(TriageCall.charged_micro_usd), 0)).where(
                     TriageCall.run_id == attempt.run_id
@@ -919,54 +921,67 @@ def _record_live(
                     result=result,
                 )
             )
-        if state != "running":
-            return result
-        try:
-            reply = invoke_live(
+    if state != "running":
+        return result
+    # Like a triage call, the provider call runs without the worker lock; its row is already
+    # reserved, and no sweep marks a running discovery row unknown.
+    accepted = None
+    try:
+        reply = retry_rate_limited(
+            lambda: invoke_live(
                 config,
                 body,
                 response_limit(effective.max_output_tokens),
                 effective.timeout_seconds,
+            ),
+            sleep,
+        )
+        state = reply.status
+        if reply.usage is not None:
+            charged = cost_micro_usd(
+                reply.usage.input_tokens,
+                reply.usage.output_tokens,
+                config,
             )
-            state = reply.status
-            if reply.usage is not None:
-                charged = cost_micro_usd(
-                    reply.usage.input_tokens,
-                    reply.usage.output_tokens,
-                    config,
-                )
-                result["usage"] = reply.usage.model_dump()
-            else:
-                result["accounting_note"] = "Usage missing; full reservation retained"
-            if charged > reservation:
-                # Unmetered runs record the overrun and keep the answer; metered runs stop.
-                result["reservation_exceeded_micro_usd"] = charged - reservation
-            if charged > reservation and not unmetered:
-                state = "reservation_exceeded"
-            elif reply.status == "completed" and reply.response is not None:
-                try:
-                    proposals = _validate_proposals(packet, reply.response)
-                except VeriFlowError:
-                    state = "invalid_output"
-                else:
-                    result.update(
-                        proposal_count=len(proposals),
-                        proposals=proposals,
-                        coverage_notes=list(reply.response.coverage_notes),
-                        candidate_rows_created=_persist_candidates(store, attempt, proposals),
-                    )
-            elif reply.status == "completed":
+            result["usage"] = reply.usage.model_dump()
+        else:
+            result["accounting_note"] = "Usage missing; full reservation retained"
+        if charged > reservation:
+            # Unmetered runs record the overrun and keep the answer; metered runs stop.
+            result["reservation_exceeded_micro_usd"] = charged - reservation
+        if charged > reservation and not unmetered:
+            state = "reservation_exceeded"
+        elif reply.status == "completed" and reply.response is not None:
+            try:
+                proposals = _validate_proposals(packet, reply.response)
+            except VeriFlowError:
                 state = "invalid_output"
-        except (OSError, VeriFlowError, subprocess.SubprocessError):
-            state = "unknown"
-            result["reason"] = "Provider outcome is unknown; reservation retained"
-        result["state"] = state
+            else:
+                result.update(
+                    proposal_count=len(proposals),
+                    proposals=proposals,
+                    coverage_notes=list(reply.response.coverage_notes),
+                )
+                accepted = proposals
+        elif reply.status == "completed":
+            state = "invalid_output"
+    except RateLimited:
+        # HTTP 429 means the provider did not process the request: nothing to charge.
+        state, charged = "rate_limited", 0
+        result["reason"] = "Provider answered HTTP 429; reservation released"
+    except (OSError, VeriFlowError, subprocess.SubprocessError):
+        state = "unknown"
+        result["reason"] = "Provider outcome is unknown; reservation retained"
+    result["state"] = state
+    with exclusive_worker(store.root, FINISH_LOCK_WAIT):
+        if accepted is not None:
+            result["candidate_rows_created"] = _persist_candidates(store, attempt, accepted)
         with store.transaction() as session:
             record = session.get(DiscoveryCall, identity)
             record.state = state
             record.charged_micro_usd = charged
             record.result = result
-        return result
+    return result
 
 
 def run_hybrid_discovery(store, attempt_id, options):
@@ -1058,6 +1073,8 @@ if __name__ == "__main__":
         raw = adapter._request_raw(payload["body"], limit)
         reply = parse_discovery_response(config.provider, raw)
         sys.stdout.buffer.write(canonical(reply.model_dump()))
+    except urllib.error.HTTPError as error:
+        sys.exit(RATE_LIMITED_EXIT if error.code == 429 else 1)
     except Exception:
         # Never echo provider errors, headers, source or secrets from the child process.
         sys.exit(1)

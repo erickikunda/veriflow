@@ -206,9 +206,7 @@ class Extractor:
                     with tarfile.open(fileobj=reader, mode="r|", tarinfo=BoundedTarInfo) as opened:
                         for item in opened:
                             if not item.isfile() and not item.isdir():
-                                raise VeriFlowError(
-                                    "Archive links and special files are forbidden"
-                                )
+                                raise VeriFlowError("Archive links and special files are forbidden")
                             if item.sparse is not None:
                                 raise VeriFlowError("Sparse archive members are unsupported")
                             target = self.member(item.name, item.isdir())

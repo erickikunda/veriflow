@@ -56,6 +56,9 @@ def scan_run(
     discovery_profile=None,
     *,
     advisory=None,
+    share_cpg=False,
+    heap_mb=2048,
+    pause_worker=False,
 ):
     if discovery_profile == "auto":
         from veriflow.joern_selection import scan_selected
@@ -71,6 +74,8 @@ def scan_run(
             query_timeout,
             skip_existing,
             advisory=advisory,
+            share_cpg=share_cpg,
+            heap_mb=heap_mb,
         )
     if discovery_profile == "default":
         discovery_profile = None
@@ -149,6 +154,9 @@ def scan_run(
         rust_home=rust_home if language == "rust" else None,
         extraction_timeout=extraction_timeout,
         discovery_profile=discovery_profile,
+        share_cpg=share_cpg,
+        heap_mb=heap_mb,
+        pause_worker=pause_worker,
     )
     report = publish_report(store, run.repo_id, run_id, scan["attempt_id"])
     if advisory is not None:
