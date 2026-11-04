@@ -49,6 +49,9 @@ dev = ["pytest>=8.4,<10", "ruff>=0.12,<1"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "postgres: needs a real PostgreSQL (VERIFLOW_FLEET_TEST_DATABASE_URL); fails, not skips, when VERIFLOW_FLEET_REQUIRE_POSTGRES=1",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -60,4 +63,6 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/veriflow/cli.py" = ["B008"]
+# Generated from the fleet metadata by a PostgreSQL diff; check expressions stay on one line.
+"src/veriflow/fleet/migrations/versions/*.py" = ["E501"]
 "tests/fixtures/joern-flask*/**" = ["E501", "F401", "F811", "F841", "I001"]

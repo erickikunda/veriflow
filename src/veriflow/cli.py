@@ -1872,3 +1872,8 @@ def acquire_gcs_command(
             reader.close()
 
     perform(operation)
+
+
+from veriflow.fleet.cli import fleet_app  # noqa: E402
+
+app.add_typer(fleet_app, name="fleet")

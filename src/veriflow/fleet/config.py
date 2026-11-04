@@ -135,12 +135,30 @@ class ArtifactBackend(Strict):
         return self
 
 
+class DatabaseSettings(Strict):
+    """Bounded pool and per-session deadlines; no transaction may wait unbounded."""
+
+    pool_size: int = Field(default=5, ge=1, le=50)
+    max_overflow: int = Field(default=5, ge=0, le=50)
+    pool_timeout_seconds: int = Field(default=10, ge=1, le=60)
+    connect_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    statement_timeout_ms: int = Field(default=5000, ge=100, le=60_000)
+    lock_timeout_ms: int = Field(default=2000, ge=10, le=60_000)
+    idle_in_transaction_timeout_ms: int = Field(default=10_000, ge=100, le=600_000)
+
+
+EnvName = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
+
+
 class FleetConfig(Strict):
     schema_version: Literal["1"]
     config_kind: Literal["fleet_config"]
     deployment_profile: Literal["development", "production"]
     development_credentials: bool = False
-    database_url_env: Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
+    # Environment variable names; the URLs (with credentials) are never in the file.
+    database_url_env: EnvName
+    migration_database_url_env: EnvName | None = None
+    database: DatabaseSettings = DatabaseSettings()
     artifact_backend: ArtifactBackend
     tenants: tuple[OpaqueId, ...] = Field(min_length=1, max_length=1000)
     bindings: tuple[Binding, ...] = Field(max_length=10_000)
@@ -153,6 +171,8 @@ class FleetConfig(Strict):
                 raise ValueError("development credentials are rejected in production")
             if self.artifact_backend.kind == "filesystem":
                 raise ValueError("filesystem artifacts are for development and tests only")
+        if self.migration_database_url_env == self.database_url_env:
+            raise ValueError("the migration role needs its own database URL")
         known = set(self.tenants)
         if any(b.tenant_id is not None and b.tenant_id not in known for b in self.bindings):
             raise ValueError("a binding names an unknown tenant")

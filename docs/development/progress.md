@@ -1,5 +1,17 @@
 # Implementation progress through Slice 165
 
+## Fleet F02 — PostgreSQL persistence and migration lifecycle
+
+[Fleet F02](fleet-f02.md) adds the fleet PostgreSQL schema in its own `fleet` schema and
+Alembic history (`f0001_core`, `f0002_operator`, 20 tables), separate from the local SQLite
+history. Composite tenant foreign keys reject cross-tenant references; unique constraints cover
+idempotency keys, attempt numbers and generations, logical jobs per epoch, one accepted result
+per job and epoch, and one published version per draft revision. A migration role migrates
+under an advisory lock; the runtime role has row access only and refuses DDL; services check the
+schema revision at startup and never migrate; downgrade is refused in favour of forward repair.
+`veriflow fleet migrate` and `veriflow fleet db-status` are added. 47 tests run against pinned
+PostgreSQL 17.6 locally and in a new CI workflow that fails when the database is missing.
+
 ## Fleet F01 — Fleet configuration and versioned contracts
 
 [Fleet F01](fleet-f01.md) adds the fleet contracts with no runtime behaviour: strict job,
