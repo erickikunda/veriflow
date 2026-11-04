@@ -1,0 +1,104 @@
+{
+  "schema_version": "1",
+  "purpose": "Synthetic roles and operator journeys from the fleet plan, section 3; acceptance inputs for F06 onward. Roles are deployment presets, not an inheritance hierarchy.",
+  "capabilities": [
+    "fleet.read",
+    "scan.submit",
+    "scan.control",
+    "policy.write",
+    "policy.publish",
+    "schedule.write",
+    "budget.read",
+    "budget.write",
+    "fleet.admin",
+    "fleet.health.read",
+    "artifact.source.read",
+    "audit.read",
+    "worker.claim"
+  ],
+  "tenants": ["tenant-a", "tenant-b"],
+  "roles": [
+    {"principal": "viewer-a", "tenant": "tenant-a", "capabilities": ["fleet.read"]},
+    {"principal": "operator-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "scan.submit", "scan.control"]},
+    {"principal": "policy-admin-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "policy.write", "policy.publish"]},
+    {"principal": "scheduler-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "scan.submit", "schedule.write"]},
+    {"principal": "budget-admin-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "budget.read", "budget.write"]},
+    {"principal": "fleet-admin", "tenant": "tenant-a", "capabilities": ["fleet.admin", "fleet.health.read"]},
+    {"principal": "source-reader-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "artifact.source.read"]},
+    {"principal": "auditor-a", "tenant": "tenant-a", "capabilities": ["fleet.read", "audit.read"]},
+    {"principal": "operator-b", "tenant": "tenant-b", "capabilities": ["fleet.read", "scan.submit", "scan.control"]},
+    {"principal": "worker-1", "tenant": null, "service": true, "capabilities": ["worker.claim"]}
+  ],
+  "journeys": [
+    {
+      "id": "publish-and-submit",
+      "slice": "F06",
+      "actors": ["policy-admin-a", "operator-a"],
+      "steps": ["publish a discovery-only policy", "preview a mixed-validity CSV", "submit", "open batch status", "download the exact report"],
+      "expect": "One batch; every rejected row stays visible; the report matches the published bytes."
+    },
+    {
+      "id": "monitor-running-scan",
+      "slice": "F06",
+      "actors": ["operator-a"],
+      "steps": ["open a running scan", "watch phase and profile progress", "observe a quiet but heartbeating stage", "reconnect after a disconnect"],
+      "expect": "Progress never regresses; unknown totals show no percentage; stale data is labelled."
+    },
+    {
+      "id": "control-actions",
+      "slice": "F06",
+      "actors": ["operator-a"],
+      "steps": ["pause", "resume", "cancel while a child runs", "retry a dead job with a reason"],
+      "expect": "One receipt per action; cancel shows stopping until children stop; old results stay as history."
+    },
+    {
+      "id": "viewer-cannot-control",
+      "slice": "F06",
+      "actors": ["viewer-a"],
+      "steps": ["call the scan action API directly"],
+      "expect": "403; hidden buttons are not the control."
+    },
+    {
+      "id": "cross-tenant-isolation",
+      "slice": "F06",
+      "actors": ["operator-b"],
+      "steps": ["list scans", "fetch a tenant-a scan, events and artifact by ID"],
+      "expect": "404 for concealed resources; counts exclude tenant-a."
+    },
+    {
+      "id": "source-artifact-needs-source-permission",
+      "slice": "F06",
+      "actors": ["operator-a", "source-reader-a"],
+      "steps": ["download a report", "download a source artifact"],
+      "expect": "operator-a gets the report but not the source; source-reader-a gets both."
+    },
+    {
+      "id": "schedule-revision",
+      "slice": "F07",
+      "actors": ["scheduler-a"],
+      "steps": ["create a schedule over a DST change", "edit it", "disable it"],
+      "expect": "Old occurrences keep their revision; disabling does not cancel materialized scans."
+    },
+    {
+      "id": "budget-limit-change",
+      "slice": "F08",
+      "actors": ["budget-admin-a"],
+      "steps": ["lower a limit below obligations", "raise above the fleet ceiling"],
+      "expect": "Over-limit status blocks new admission; the raise is refused without fleet-budget authority."
+    },
+    {
+      "id": "fleet-health",
+      "slice": "F10",
+      "actors": ["fleet-admin"],
+      "steps": ["open health", "suspend dispatch with a reason"],
+      "expect": "No implicit source or budget access; suspension is audited."
+    },
+    {
+      "id": "worker-has-no-browser-access",
+      "slice": "F06",
+      "actors": ["worker-1"],
+      "steps": ["call a user page or JSON route with the worker credential"],
+      "expect": "Refused; worker credentials only reach internal job routes for their assignment."
+    }
+  ]
+}

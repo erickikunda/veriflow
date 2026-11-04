@@ -1,0 +1,35 @@
+{
+  "schema_version": "1",
+  "manifest_kind": "fleet_benchmark",
+  "corpus": "fixture",
+  "repositories": [
+    {
+      "repo_id": "synthetic-python-flask",
+      "source": {
+        "kind": "archive",
+        "source_uri": "joern-flask-vulnerable.zip",
+        "archive_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "languages": ["python"],
+      "size_class": "small",
+      "expected_profiles": null,
+      "model_policy": "off",
+      "classification": "synthetic",
+      "owner": "fleet-benchmark"
+    },
+    {
+      "repo_id": "synthetic-remote-example",
+      "source": {
+        "kind": "git",
+        "url": "https://git.example.test/synthetic/remote-example.git",
+        "commit": "0000000000000000000000000000000000000000"
+      },
+      "languages": ["java"],
+      "size_class": "medium",
+      "expected_profiles": ["java/default"],
+      "model_policy": "off",
+      "classification": "synthetic",
+      "owner": "fleet-benchmark"
+    }
+  ]
+}

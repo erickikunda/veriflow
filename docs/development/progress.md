@@ -1,5 +1,23 @@
 # Implementation progress through Slice 165
 
+## Fleet F00 — Baseline and measurement contract
+
+[Fleet F00](fleet-f00.md) starts the [distributed fleet track](../plans/distributed-fleet-implementation-plan.md).
+It adds a strict benchmark manifest (pinned archive SHA-256 or Git commit, languages, size
+class, expected profiles, model policy, classification) and `scripts/measure_fleet.py`, which
+runs the existing CSV pipeline per repository with a replay advisory, cold and then warm, and
+records wall/CPU time, largest-process memory, sampled state disk, input/output bytes, stage and
+per-profile time, retries, calls and coverage counts. Anything not measured is named
+`unavailable`. A real run over four fixture archives with local Joern 4.0.625 passed (cold mean
+13.6 s); its capacity arithmetic is labelled fixture-only and is not a capacity claim. The
+slice also records a report-field baseline and synthetic roles/operator journeys as
+acceptance inputs. The estimate uses only cold runs that scanned every planned and expected
+profile; excluded runs are counted by reason and timed apart. An operator interrupt stops and
+reaps the measured process group. Baseline finding: commit `8540f44` alone does not import,
+because tracked code needs the Slice 165 modules `joern_cpg.py` and `pipeline_timing.py`; they
+are staged with F00. The representative 50-repository corpus is still missing and stays an F14
+prerequisite.
+
 ## Slice 165 — CSV pipeline execution time (Phases 0–4)
 
 A 10-hour `run-pipeline-from-csv` run on OpenShift showed that the pipeline is fully

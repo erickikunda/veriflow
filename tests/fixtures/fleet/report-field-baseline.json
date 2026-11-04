@@ -1,0 +1,109 @@
+{
+  "schema_version": "1",
+  "purpose": "Fields of the CSV pipeline summaries that fleet views must keep; a removed field fails tests/test_fleet_baseline.py",
+  "pipeline_repository_summary": {
+    "fields": [
+      "categories",
+      "coverage_gaps",
+      "degraded_evidence_allowed",
+      "detected_languages",
+      "directory",
+      "duration_seconds",
+      "failure",
+      "findings",
+      "generated_at",
+      "limitations",
+      "llm_discovery",
+      "llm_discovery_passes",
+      "model",
+      "model_verdict_note",
+      "problems",
+      "profiles",
+      "provider",
+      "repo_id",
+      "report_kind",
+      "row_number",
+      "run_id",
+      "schema_version",
+      "security_verdict",
+      "snapshot_id",
+      "stats",
+      "status",
+      "steps",
+      "time_by_stage",
+      "unmetered",
+      "verified_finding_count"
+    ],
+    "stats": [
+      "accounted_micro_usd",
+      "accounted_usd",
+      "by_advisory",
+      "by_model_verdict",
+      "by_origin",
+      "by_triage_state",
+      "candidates",
+      "needs_review_runtime_gate",
+      "profiles_not_scanned",
+      "profiles_planned",
+      "profiles_scanned",
+      "provider_calls_this_run",
+      "triaged",
+      "ungated_candidates",
+      "without_model_answer"
+    ]
+  },
+  "pipeline_run_summary": {
+    "fields": [
+      "categories",
+      "degraded_evidence_allowed",
+      "duration_seconds",
+      "generated_at",
+      "limitations",
+      "llm_discovery",
+      "manifest",
+      "model",
+      "profile_catalog",
+      "provider",
+      "provider_stop_reason",
+      "provider_unavailable",
+      "report_kind",
+      "repositories",
+      "repository_statuses",
+      "schema_version",
+      "security_verdict",
+      "started_at",
+      "status",
+      "time_by_stage",
+      "totals",
+      "unmetered",
+      "verified_finding_count"
+    ],
+    "totals": [
+      "accounted_micro_usd",
+      "by_advisory",
+      "candidates",
+      "provider_calls_this_run",
+      "repositories",
+      "triaged"
+    ]
+  },
+  "coverage_honesty": {
+    "verified_finding_count": null,
+    "security_verdict": "not_adjudicated",
+    "repository_status_values": [
+      "completed",
+      "partial",
+      "failed"
+    ],
+    "must_display": [
+      "coverage_gaps",
+      "problems",
+      "limitations",
+      "categories",
+      "failure",
+      "profiles",
+      "unmetered",
+      "degraded_evidence_allowed"
+    ]
+  }
+}
