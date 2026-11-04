@@ -59,7 +59,7 @@ frontend service or put orchestration in browser code.
 9. Continue within the authorized scope. If external credentials, a corpus or cluster
    access are missing, complete independent work and identify the exact blocked gate.
    Do not claim that skipped checks passed. Do not print or commit secrets.
-10. Follow repository merge rules. The personal AuditFetch merge permission does not
+10. Follow repository merge rules. The earlier merge permission does not
     automatically grant merge authority for this VeriFlow repository.
 
 No sub-agent work is required by this plan. Each slice must leave a reviewable result.
