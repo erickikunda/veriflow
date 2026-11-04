@@ -1,5 +1,19 @@
 # Implementation progress through Slice 165
 
+## Fleet F01 — Fleet configuration and versioned contracts
+
+[Fleet F01](fleet-f01.md) adds the fleet contracts with no runtime behaviour: strict job,
+attempt, event, progress and result-manifest records; an operator fleet configuration that pins
+the packaged profile catalog (every query SHA-256), the Joern version, resource classes, model
+references, limits and role bindings, and refuses secret-like fields; the code-owned
+`repository-scan-v1` policy template with field-error validation, a canonical policy digest and
+an explicit mapping to `PipelineOptions` that inherits no local default (`unmetered` is always
+false); backend protocols; and the 49-route v1 API contract with a golden OpenAPI file, including
+stage-specific claim inputs, worker input grants, a `204` no-work claim response, and model
+requests carried inline or as an artifact with digest verification and operation-key conflicts. A new
+`fleet` optional extra locks FastAPI, Jinja2, Authlib, psycopg, google-cloud-storage and
+prometheus-client; F01 modules import without it. No route, table or worker exists yet.
+
 ## Fleet F00 — Baseline and measurement contract
 
 [Fleet F00](fleet-f00.md) starts the [distributed fleet track](../plans/distributed-fleet-implementation-plan.md).

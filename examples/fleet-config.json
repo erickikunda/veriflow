@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "config_kind": "fleet_config",
+  "deployment_profile": "development",
+  "development_credentials": true,
+  "database_url_env": "VERIFLOW_FLEET_DATABASE_URL",
+  "artifact_backend": {"kind": "filesystem", "prefix": "fleet-artifacts"},
+  "tenants": ["tenant-a00", "tenant-b00"],
+  "bindings": [
+    {"principal": "viewer-a", "tenant_id": "tenant-a00", "capabilities": ["fleet.read"], "repositories": null},
+    {"principal": "operator-a", "tenant_id": "tenant-a00", "capabilities": ["fleet.read", "scan.submit", "scan.control"], "repositories": null},
+    {"principal": "policy-admin-a", "tenant_id": "tenant-a00", "capabilities": ["fleet.read", "policy.write", "policy.publish"], "repositories": null},
+    {"principal": "operator-b", "tenant_id": "tenant-b00", "capabilities": ["fleet.read", "scan.submit", "scan.control"], "repositories": ["synthetic/b-only"]},
+    {"principal": "worker-1", "tenant_id": null, "service": true, "capabilities": ["worker.claim"], "repositories": null}
+  ],
+  "catalog": {
+    "profile_catalog_sha256": "252faedaca36042982c6e59bb43ce5ee41eeeb4b2dd0859f2c2f4cda263e8a35",
+    "tools": {"joern_version": "4.0.625", "image_digest": null},
+    "classifications": ["synthetic", "internal"],
+    "resource_classes": [
+      {"id": "standard", "cpu_millicores": 4000, "memory_mb": 8192, "scratch_mb": 20480, "joern_heap_mb": 4096, "max_overall_deadline_seconds": 7200},
+      {"id": "large", "cpu_millicores": 8000, "memory_mb": 32768, "scratch_mb": 102400, "joern_heap_mb": 24576, "max_overall_deadline_seconds": 21600}
+    ],
+    "model_references": [
+      {"id": "synthetic-hosted", "version": 1, "provider": "anthropic", "model": "claude-sonnet-5-5", "credential_reference": "fleet-anthropic", "allowed_classifications": ["synthetic"], "max_output_tokens": 1024, "input_micro_usd_per_1k": 3000, "output_micro_usd_per_1k": 15000}
+    ],
+    "limits": {
+      "max_retry_ceiling": 3,
+      "max_requests_per_run": 2000,
+      "max_micro_usd_per_run": 50000000,
+      "max_triage_concurrency": 8,
+      "max_rows_per_submission": 1000,
+      "max_extraction_timeout_seconds": 1800,
+      "max_query_timeout_seconds": 1800
+    }
+  }
+}

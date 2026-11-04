@@ -1,0 +1,17 @@
+{
+  "template_id": "repository-scan-v1",
+  "template_version": 1,
+  "profiles": "auto",
+  "evidence_mode": "strict",
+  "model_mode": "off",
+  "model_reference": null,
+  "ungated_triage": false,
+  "source_transmission": "none",
+  "classifications": ["synthetic", "internal"],
+  "resource_class": "standard",
+  "deadlines": {"extraction_timeout_seconds": 300, "query_timeout_seconds": 600, "overall_deadline_seconds": 3600},
+  "retry_ceiling": 2,
+  "model_caps": {"max_requests": 0, "max_micro_usd": 0},
+  "triage_concurrency": 1,
+  "result_reuse": "never"
+}

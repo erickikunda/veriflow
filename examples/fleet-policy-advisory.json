@@ -1,0 +1,17 @@
+{
+  "template_id": "repository-scan-v1",
+  "template_version": 1,
+  "profiles": ["python/python-flask-system-v1", "python/python-flask-path-v1"],
+  "evidence_mode": "strict",
+  "model_mode": "advisory",
+  "model_reference": "synthetic-hosted",
+  "ungated_triage": false,
+  "source_transmission": "approved_gateway",
+  "classifications": ["synthetic"],
+  "resource_class": "standard",
+  "deadlines": {"extraction_timeout_seconds": 300, "query_timeout_seconds": 600, "overall_deadline_seconds": 3600},
+  "retry_ceiling": 2,
+  "model_caps": {"max_requests": 200, "max_micro_usd": 2000000},
+  "triage_concurrency": 4,
+  "result_reuse": "never"
+}
