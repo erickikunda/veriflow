@@ -52,6 +52,8 @@ class Host(StrictModel):
     proxy: str | None = None
     owner: Annotated[str, Field(min_length=1, max_length=200)] = "pr-scan"
     classification: Annotated[str, Field(min_length=1, max_length=100)]
+    # The host's PAT then also needs write access to pull request comments.
+    comments_enabled: bool = False
 
     @field_validator("web_host")
     @classmethod

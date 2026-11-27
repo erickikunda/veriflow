@@ -50,6 +50,7 @@ def test_migration_repeatable(store):
         "api_tokens",
         "pr_scan_requests",
         "pr_scan_events",
+        "pr_comments",
     }
     with store.engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1

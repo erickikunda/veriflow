@@ -147,6 +147,28 @@ def create_app(service):
             },
         )
 
+    @app.get("/v1/pr-scans/{run_id}/summary", tags=["reports"])
+    def summary(run_id: RunId, token: Caller):
+        """The PR-level Markdown view (the comment body), as a download."""
+        return Response(
+            service.summary(run_id, token).encode("utf-8"),
+            media_type=MEDIA["markdown"],
+            headers={
+                "Content-Disposition": f'attachment; filename="pr-scan-{run_id[:8]}.md"',
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            },
+        )
+
+    @app.get("/v1/pr-scans/{run_id}/comment", tags=["comments"])
+    def comment_state(run_id: RunId, token: Caller):
+        """not_requested, pending, posted, updated, skipped_newer_run, skipped_* or failed."""
+        return service.comment(run_id, token)
+
+    @app.post("/v1/pr-scans/{run_id}/comment", tags=["comments"])
+    def comment_now(run_id: RunId, token: Caller):
+        """Post or refresh the comment for a final run; 409 while the run is not final."""
+        return service.comment_now(run_id, token)
+
     @app.post("/v1/pr-scans/{run_id}/cancel", tags=["pr-scans"])
     def cancel(run_id: RunId, token: Caller):
         """Stop the scan; model calls already in flight finish and are recorded."""

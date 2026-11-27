@@ -1,4 +1,4 @@
-# PR scan API: operator guide (P03 baseline)
+# PR scan API: operator guide (P04 baseline)
 
 This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
 and the routes. P10 completes it with the container image and the production limits. The API
@@ -100,9 +100,34 @@ A second request for a scan that is still queued or running gets the same `run_i
 (`deduplicated: true`). A later scan of the same head commit with the same inputs reuses the
 finished result (`reused_from`) with no archive download and no model call.
 
-## 6. What this does not do yet
+## 6. PR comments
 
-- No PR comment or GitHub Action (P04, P05).
+A scan can post **one** comment on its pull request, and later scans edit it.
+
+1. Give the host's PAT write access to pull request comments. For a fine-grained PAT:
+   `Contents: read`, `Metadata: read`, `Pull requests: read and write`. **Warning: a classic
+   PAT needs `repo`, which also allows push; use a fine-grained PAT.**
+2. Set `"comments_enabled": true` on the host in the configuration.
+3. Create the token with `--may-comment`.
+4. Send `"comment": true` with `POST /v1/pr-scans`.
+
+The server writes the comment, not the caller. It finds its comment by a hidden marker and by
+the PAT user as author, so a retry never makes a second comment. A scan never replaces the
+comment of a scan created later for the same pull request (`skipped_newer_run`). A failed
+comment does not change the result; see `comment_state` on the run,
+`GET /v1/pr-scans/{run_id}/comment`, and retry with `POST /v1/pr-scans/{run_id}/comment`.
+`GET /v1/pr-scans/{run_id}/summary` downloads the same Markdown.
+
+The comment shows, for each triaged candidate: the CWE, a link to the head commit line, the
+origin, the relevance, the model assessment and the model-reported confidence (both
+unverified, the confidence not calibrated), and the gate result. When the evidence gate rejects
+the model's citations, the row says `abstained (evidence gate)` and the model text is left out.
+Model and repository text is made inert: HTML and Markdown are escaped, and mentions, issue
+references, URLs and commit-like hex become code spans. The comment holds no source text.
+
+## 7. What this does not do yet
+
+- No GitHub Action or OIDC (P05).
 - No diff-closure scope, verdict cache or prompt caching (P06–P08).
 - `/v1/ready` checks that each PAT is present and well formed; it does not ask GitHub.
 - A request body without `Content-Length` (chunked) is not bounded by the API; bound it at the

@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P04 — PR comments and model confidence
+
+[PR scan P04](pr-scan-p04.md) makes triage ask for a model-reported confidence (`low`, `medium`,
+`high`; uncalibrated; no gate reads it), with `PROMPT_VERSION` 4. An API scan with
+`"comment": true` can create or edit one VeriFlow comment on its pull request. The host must
+enable comments and the token needs `may_comment`. The comment is found by a hidden marker and
+the PAT user, so a retry never makes a second one, and a run never replaces a newer run's
+comment. Untrusted text is escaped and mentions, references and URLs become code spans. A gate
+abstention hides the model text. Comment state is on the run, not in the immutable result.
+Migration `0014`; 27 tests. No live comment has been written yet.
+
 ## PR scan P03 — REST API, persistence and worker
 
 [PR scan P03](pr-scan-p03.md) adds `veriflow serve`, migration `0013` and hashed API tokens

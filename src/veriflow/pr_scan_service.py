@@ -25,6 +25,7 @@ from veriflow.llm_discovery import DISCOVERY_SUFFIXES, DiscoveryOptions
 from veriflow.persistence import (
     ApiToken,
     EvidenceBundle,
+    PrComment,
     PrScanEvent,
     PrScanRequest,
     TriageCall,
@@ -48,6 +49,8 @@ FINAL = {"completed", "completed_with_gaps", "no_supported_cwe", "failed", "canc
 REUSABLE = {"completed", "completed_with_gaps", "no_supported_cwe"}
 REPORT_FORMATS = {"json", "markdown", "html", "scan-csv", "candidates-csv", "sarif"}
 MAX_PAGE = 100
+COMMENT_ATTEMPTS = 3
+sleep = time.sleep
 
 
 class ApiError(VeriFlowError):
@@ -77,6 +80,7 @@ class ScanRequestBody(StrictModel):
     cwes: Annotated[list[Annotated[str, Field(max_length=16)]], Field(max_length=64)] | None = None
     cwe_mode: Literal["add", "replace"] = "add"
     triage_scope: Literal["relevant", "all"] = "relevant"
+    comment: bool = False
     wait_seconds: Annotated[int, Field(ge=0, le=60)] = 0
 
 
@@ -314,6 +318,8 @@ class Service:
             raise ApiError(400, "invalid_idempotency_key", "Idempotency-Key is malformed")
         ref = self._ref(body.pr_url, token)
         resolved = self._resolve(body.cwes, body.cwe_mode)
+        if body.comment:
+            self._may_comment(token, ref.host)
         request = {
             "pr_url": ref.url,
             "repository": ref.identity,
@@ -322,11 +328,19 @@ class Service:
             "cwe_mode": body.cwe_mode,
             "effective_cwes": resolved["effective"],
             "triage_scope": body.triage_scope,
+            "comment": body.comment,
         }
         body_sha = hashlib.sha256(canonical(request)).hexdigest()
         dedup = hashlib.sha256(
             canonical(
-                [ref.identity, ref.number, resolved["effective"], body.triage_scope, self.digest]
+                [
+                    ref.identity,
+                    ref.number,
+                    resolved["effective"],
+                    body.triage_scope,
+                    body.comment,
+                    self.digest,
+                ]
             )
         ).hexdigest()
         deduplicated = False
@@ -389,6 +403,7 @@ class Service:
             attempts=0,
             cancel_requested=False,
             created_at=now(),
+            comment_state="pending" if request.get("comment") else "not_requested",
         )
         session.add(row)
         session.flush()
@@ -466,6 +481,14 @@ class Service:
             ),
             "notice": "A preview runs no scan and no model call.",
         }
+
+    def _may_comment(self, token, host_name):
+        if not self.config.host(host_name).comments_enabled:
+            raise ApiError(
+                403, "comment_not_allowed", "PR comments are not enabled for this GitHub host"
+            )
+        if not token["may_comment"]:
+            raise ApiError(403, "comment_not_allowed", "This token may not request PR comments")
 
     # Views
 
@@ -772,7 +795,112 @@ class Service:
             row.state, row.error, row.result_sha256 = state, (error or None) and error[:500], digest
             row.finished_at = now()
             self._event(session, run_id, "finished", {"state": state})
+            wants_comment = bool(request.get("comment")) and digest is not None
+            if request.get("comment") and not wants_comment:
+                row.comment_state = "skipped_no_result"
+            if state == "cancelled":
+                wants_comment, row.comment_state = False, "skipped_cancelled"
+        if wants_comment:
+            self.post_comment(run_id)
         self._notify()
+
+    # Comments
+
+    def post_comment(self, run_id):
+        """Create or edit the PR's one VeriFlow comment; a failure never changes the result."""
+        from veriflow.pr_comment import body_sha256, publish, render
+
+        with self.store.transaction() as session:
+            row = session.get(PrScanRequest, run_id)
+            repository, number, created = row.repository, row.number, row.created_at
+            digest = row.result_sha256
+        raw = (self.root / run_id / "result.json").read_bytes()
+        if digest is None or hashlib.sha256(raw).hexdigest() != digest:
+            return self._comment_state(run_id, "failed", None, "result_integrity")
+        result = json.loads(raw)
+        pull_key = f"{repository}#{number}"
+        with self.store.transaction() as session:
+            record = session.get(PrComment, pull_key)
+            if (
+                record is not None
+                and record.last_run_id != run_id
+                and (record.last_run_created_at or "") > created
+            ):
+                return self._comment_state(run_id, "skipped_newer_run", record.comment_url)
+            known = record.comment_id if record else None
+        host = self.config.host(repository.split("/")[0])
+        body = render(result, run_id)
+        error = None
+        for attempt in range(1, COMMENT_ATTEMPTS + 1):
+            try:
+                token = read_token(host, self.environ)
+                client = self.client_factory(host)
+                action, comment_id, url = publish(
+                    client,
+                    host,
+                    token,
+                    self.config.limits,
+                    repository,
+                    number,
+                    body,
+                    known,
+                )
+                break
+            except VeriFlowError as exc:
+                error = str(exc)
+                if "may not write" in error or attempt == COMMENT_ATTEMPTS:
+                    return self._comment_state(run_id, "failed", None, error)
+                sleep(2 ** (attempt - 1))
+        with self.store.transaction() as session:
+            record = session.get(PrComment, pull_key)
+            if record is None:
+                record = PrComment(pull=pull_key, updated_at=now())
+                session.add(record)
+            record.comment_id, record.comment_url = comment_id, url
+            record.last_run_id, record.last_run_created_at = run_id, created
+            record.last_head_sha = (result.get("pull_request") or {}).get("head_sha")
+            record.body_sha256, record.updated_at = body_sha256(body), now()
+        return self._comment_state(run_id, action, url)
+
+    def _comment_state(self, run_id, state, url, error=None):
+        with self.store.transaction() as session:
+            row = session.get(PrScanRequest, run_id)
+            row.comment_state, row.comment_url = state, url
+            self._event(
+                session,
+                run_id,
+                f"comment_{state}",
+                {"error": error[:300]} if error else ({"url": url} if url else {}),
+            )
+        return self.comment(run_id, None)
+
+    def comment(self, run_id, token):
+        with self.store.transaction() as session:
+            row = (
+                session.get(PrScanRequest, run_id)
+                if token is None
+                else self._row(session, run_id, token)
+            )
+            return {
+                "run_id": run_id,
+                "requested": bool(row.request.get("comment")),
+                "state": row.comment_state or "not_requested",
+                "url": row.comment_url,
+            }
+
+    def comment_now(self, run_id, token):
+        with self.store.transaction() as session:
+            row = self._row(session, run_id, token)
+            state, repository, digest = row.state, row.repository, row.result_sha256
+        if state not in FINAL or state == "cancelled" or digest is None:
+            raise ApiError(409, "not_final", f"The scan is {state}; there is no result to post")
+        self._may_comment(token, repository.split("/")[0])
+        return self.post_comment(run_id)
+
+    def summary(self, run_id, token):
+        from veriflow.pr_comment import render
+
+        return render(self.result(run_id, token), run_id)
 
     # Operator views
 
@@ -835,6 +963,8 @@ def row_view(row):
         "cancel_requested": row.cancel_requested,
         "reused_from": row.reused_from,
         "veriflow_run_id": row.veriflow_run_id,
+        "comment_state": row.comment_state or "not_requested",
+        "comment_url": row.comment_url,
         "error": row.error,
         "created_at": row.created_at,
         "started_at": row.started_at,

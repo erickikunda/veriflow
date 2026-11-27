@@ -121,10 +121,10 @@ class HttpClient:
             NoRedirect(),
         )
 
-    def _open(self, url, headers, timeout):
+    def _open(self, url, headers, timeout, method="GET", data=None):
         if not url.startswith("https://"):
             raise VeriFlowError("GitHub transport accepts HTTPS URLs only")
-        request = urllib.request.Request(url, headers=headers, method="GET")
+        request = urllib.request.Request(url, headers=headers, method=method, data=data)
         try:
             return self.opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -133,7 +133,11 @@ class HttpClient:
             raise VeriFlowError("GitHub host is not reachable") from None
 
     def get(self, url, headers, limit, timeout):
-        with self._open(url, headers, timeout) as response:
+        return self.send("GET", url, headers, None, limit, timeout)
+
+    def send(self, method, url, headers, data, limit, timeout):
+        """One request with an optional JSON body; a non-2xx body is never read."""
+        with self._open(url, headers, timeout, method, data) as response:
             status = response.status if hasattr(response, "status") else response.code
             heads = {k.lower(): v for k, v in response.headers.items()}
             body = response.read(limit + 1) if 200 <= status < 300 else b""

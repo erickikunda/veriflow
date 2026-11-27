@@ -309,6 +309,22 @@ class PrScanRequest(Base):
     created_at: Mapped[str] = mapped_column(String(40))
     started_at: Mapped[str | None] = mapped_column(String(40))
     finished_at: Mapped[str | None] = mapped_column(String(40))
+    comment_state: Mapped[str | None] = mapped_column(String(30))
+    comment_url: Mapped[str | None] = mapped_column(String(2048))
+
+
+class PrComment(Base):
+    """The one VeriFlow comment on a pull request and the run that last wrote it."""
+
+    __tablename__ = "pr_comments"
+    pull: Mapped[str] = mapped_column(String(420), primary_key=True)
+    comment_id: Mapped[int | None] = mapped_column(BigInteger)
+    comment_url: Mapped[str | None] = mapped_column(String(2048))
+    last_run_id: Mapped[str | None] = mapped_column(String(36))
+    last_run_created_at: Mapped[str | None] = mapped_column(String(40))
+    last_head_sha: Mapped[str | None] = mapped_column(String(64))
+    body_sha256: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[str] = mapped_column(String(40))
 
 
 class PrScanEvent(Base):

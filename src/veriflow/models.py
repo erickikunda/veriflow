@@ -18,7 +18,7 @@ from veriflow.bundles import canonical
 from veriflow.claims import EvidenceClaim, bundle_engine, requirements
 from veriflow.domain import VeriFlowError
 
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 # Child exit status for HTTP 429 only; every other failure stays exit 1 (charge unknown).
 RATE_LIMITED_EXIT = 75
 
@@ -57,8 +57,10 @@ INSTRUCTIONS = (
     "A likely_false_positive suggestion also requires present guard and counterevidence claims. "
     "Consider counterevidence and missing context. Abstain when evidence is insufficient. "
     "needs_review means suspected risk; likely_false_positive is only a review suggestion. "
-    "Neither decision verifies a vulnerability or authorizes suppressing a finding."
+    "Neither decision verifies a vulnerability or authorizes suppressing a finding. "
+    "Report your own confidence in the decision as low, medium or high; it is not calibrated."
 )
+CONFIDENCE = ("low", "medium", "high")
 
 
 class StrictModel(BaseModel):
@@ -74,6 +76,8 @@ class Decision(StrictModel):
     evidence_ids: list[str] = Field(max_length=MAX_CITATIONS)
     counterevidence: str = Field(max_length=2000)
     claims: list[EvidenceClaim] = Field(default_factory=list, max_length=MAX_CITATIONS)
+    # Model-reported and uncalibrated; no gate reads it. A legacy replay may omit it.
+    confidence: Literal["low", "medium", "high"] | None = None
 
 
 class Usage(StrictModel):
@@ -162,6 +166,13 @@ def request_body(bundle, config, *, review_policy=None, store=None):
     schema = Decision.model_json_schema()
     # Live Structured Outputs requires every property. Legacy replay may omit claims locally.
     schema["required"] = list(schema["properties"])
+    # On the wire the model must choose a level; only legacy replies may lack one.
+    schema["properties"]["confidence"] = {
+        "title": "Confidence",
+        "type": "string",
+        "enum": list(CONFIDENCE),
+        "description": "Model-reported confidence in the decision; not calibrated",
+    }
     if config.provider == "ollama":
         body = {
             "model": config.model,

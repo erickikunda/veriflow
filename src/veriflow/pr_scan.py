@@ -313,7 +313,7 @@ def triage_view(row, call):
         "source": "model",
         "disposition": result.get("disposition", "abstain"),
         "model_assessment_unverified": decision.get("verdict"),
-        "model_confidence_unverified": decision.get("confidence", "not_reported"),
+        "model_confidence_unverified": decision.get("confidence") or "not_reported",
         "explanation_unverified": decision.get("rationale"),
         "counterevidence_unverified": decision.get("counterevidence"),
         "evidence_ids": decision.get("evidence_ids", []),

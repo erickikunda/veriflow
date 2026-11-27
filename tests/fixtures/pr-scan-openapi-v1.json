@@ -58,6 +58,11 @@
       "ScanRequestBody": {
         "additionalProperties": false,
         "properties": {
+          "comment": {
+            "default": false,
+            "title": "Comment",
+            "type": "boolean"
+          },
           "cwe_mode": {
             "default": "add",
             "enum": [
@@ -732,6 +737,120 @@
         ]
       }
     },
+    "/v1/pr-scans/{run_id}/comment": {
+      "get": {
+        "description": "not_requested, pending, posted, updated, skipped_newer_run, skipped_* or failed.",
+        "operationId": "comment_state_v1_pr_scans__run_id__comment_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f-]{36}$",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Comment State",
+        "tags": [
+          "comments"
+        ]
+      },
+      "post": {
+        "description": "Post or refresh the comment for a final run; 409 while the run is not final.",
+        "operationId": "comment_now_v1_pr_scans__run_id__comment_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f-]{36}$",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Comment Now",
+        "tags": [
+          "comments"
+        ]
+      }
+    },
     "/v1/pr-scans/{run_id}/events": {
       "get": {
         "operationId": "events_v1_pr_scans__run_id__events_get",
@@ -1068,6 +1187,64 @@
         "summary": "Result",
         "tags": [
           "pr-scans"
+        ]
+      }
+    },
+    "/v1/pr-scans/{run_id}/summary": {
+      "get": {
+        "description": "The PR-level Markdown view (the comment body), as a download.",
+        "operationId": "summary_v1_pr_scans__run_id__summary_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f-]{36}$",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Summary",
+        "tags": [
+          "reports"
         ]
       }
     },

@@ -92,6 +92,7 @@ def test_migration_from_six_preserves_existing_reports(store, evaluation):
     report = evaluation[3]()
     # Recreate the prior schema boundary in this isolated test database.
     with store.engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE pr_comments")
         conn.exec_driver_sql("DROP TABLE pr_scan_events")
         conn.exec_driver_sql("DROP TABLE pr_scan_requests")
         conn.exec_driver_sql("DROP TABLE api_tokens")

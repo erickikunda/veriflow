@@ -232,6 +232,7 @@ Actions OIDC token (section 9.2). All IDs are opaque. Mutations accept
 | `GET /pr-scans/{run_id}/candidates/{candidate_id}` | One candidate: evidence bundle, gate results, triage history |
 | `GET /pr-scans/{run_id}/events?after=` | Ordered event feed with a cursor; optional server-sent events |
 | `POST /pr-scans/{run_id}/cancel` | Stop the run; calls in flight finish and are recorded |
+| `GET /pr-scans/{run_id}/summary` | The PR-level Markdown view (the comment body) as a download (P04) |
 | `GET /pr-scans/{run_id}/comment` | Comment state (`not_requested`, `pending`, `posted`, `updated`, `skipped_newer_run`, `failed`) and the comment URL |
 | `POST /pr-scans/{run_id}/comment` | Post or refresh the comment for a final run; idempotent; `409` while the run is not final |
 | `POST /pr-scans/{run_id}/rescan` | New run for the same PR at its current head SHA, with the same inputs |
@@ -277,7 +278,6 @@ or read `/events`. A later slice can add an outbound webhook when a run is final
           "input_tokens": 0, "output_tokens": 0, "charged_micro_usd": 0},
   "coverage_gaps": [],
   "limitations": [],
-  "comment": {"requested": true, "state": "posted", "url": "…"},
   "notice": "Candidates and unverified model output; not a security verdict."
 }
 ```
@@ -417,9 +417,10 @@ when the host or the API token does not allow comments.
 `<!-- veriflow:pr-scan:{host}/{owner}/{repo}#{number} -->`. The server finds the comment by the
 marker and by the PAT user as author, and edits it. If none exists, it creates one. The
 `pr_comments` row stores the comment ID, so a retry does not make a second comment. A run never
-replaces a comment written for a newer head SHA (`skipped_newer_run`). A comment failure does
-not change the scan result; the result shows `comment.state: failed`, and
-`POST /pr-scans/{id}/comment` can retry.
+replaces the comment of a run created later for the same pull request (`skipped_newer_run`). A
+comment failure does not change the scan result: the result file is immutable, so the comment
+state is on the run status (`comment_state`, `comment_url`) and `GET /pr-scans/{id}/comment`,
+and `POST /pr-scans/{id}/comment` can retry.
 
 **Content.** Markdown, at most 60 000 characters (the GitHub limit is 65 536):
 
