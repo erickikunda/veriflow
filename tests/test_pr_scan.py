@@ -72,14 +72,28 @@ def joern_home(tmp_path, monkeypatch):
             builds.append(command)
             Path(command[command.index("--output") + 1]).write_bytes(b"synthetic cpg")
         if name == "analyze":
+            analyses.append(root)
             query = (root / "query.sc").read_text()
             rule = re.search(r'"rule_id" -> "([^"]+)"', query)
             (root / "flows.json").write_text(
                 json.dumps({**FLOW, **({"rule_id": rule.group(1)} if rule else {})})
             )
+        if name == "batch_analyze":
+            if batch_hooks.get("fail"):
+                raise joern.VeriFlowError("Joern batch_analyze exited 1")
+            out = Path(next(a for a in command if a.startswith("outDir=")).removeprefix("outDir="))
+            rules = re.findall(r'"rule_id" -> "([^"]+)"', (root / "batch.sc").read_text())
+            batches.append(rules)
+            for position, rule in enumerate(rules):
+                if position in batch_hooks.get("skip", ()):
+                    continue
+                (out / f"q{position}.json").write_text(json.dumps({**FLOW, "rule_id": rule}))
 
+    analyses, batches, batch_hooks = [], [], {}
     monkeypatch.setattr(joern, "stage", fake)
-    return SimpleNamespace(path=home, builds=builds)
+    return SimpleNamespace(
+        path=home, builds=builds, analyses=analyses, batches=batches, batch_hooks=batch_hooks
+    )
 
 
 def options(home, adapter=None, **changes):

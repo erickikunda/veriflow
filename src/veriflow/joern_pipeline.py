@@ -59,6 +59,7 @@ def scan_run(
     share_cpg=False,
     heap_mb=2048,
     pause_worker=False,
+    precomputed=None,
 ):
     if discovery_profile == "auto":
         from veriflow.joern_selection import scan_selected
@@ -157,6 +158,7 @@ def scan_run(
         share_cpg=share_cpg,
         heap_mb=heap_mb,
         pause_worker=pause_worker,
+        **({"precomputed": precomputed} if precomputed is not None else {}),
     )
     report = publish_report(store, run.repo_id, run_id, scan["attempt_id"])
     if advisory is not None:

@@ -1945,6 +1945,9 @@ def pr_scan_command(
     verdict_cache: Annotated[
         bool, typer.Option(help="Reuse decisions for identical evidence; the gate still runs")
     ] = True,
+    batch_profiles: Annotated[
+        bool, typer.Option(help="Run a language's other profiles in one Joern JVM")
+    ] = True,
     unmetered: Annotated[
         bool, typer.Option(help="Bypass every budget check; charges are still recorded")
     ] = True,
@@ -2024,6 +2027,7 @@ def pr_scan_command(
                 cwe_mode=cwe_mode,
                 triage_scope=triage_scope,
                 skip_without_marker=not llm_discovery_always,
+                batch_profiles=batch_profiles,
             )
         )
         return outcome

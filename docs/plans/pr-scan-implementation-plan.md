@@ -657,11 +657,27 @@ the output of separate profile runs on every profile fixture. Measure on at leas
 pull requests of different sizes, and record cold and warm times for each stage in the slice
 note. Do not claim a latency target that was not measured.
 
+As built (measurement first): on the Java fixture with Joern 4.0.625 on the host, the shared
+CPG build took about 5.5 s and each profile's analyze about 3 s, mostly JVM start and script
+compile. So P08 builds the one-JVM batch: the first profile of a language builds the shared CPG,
+and one batch JVM runs the queries of the other batchable profiles (no hooks; not C# or Rust).
+Six Java profiles went from 24.9 s to 12.4 s with identical native output. The diff-closure scope
+and the CPG cache by scope digest move to P09. The tree-sitter index does not resolve symbols to
+files for every Joern language, so a correct closure is a large and risky change. A scope digest
+also changes with almost every push to that language. Both must first show their value on a
+real large repository. The overlap of scan and triage is not used by the PR path yet. The
+measurement on three real pull requests is still open: it needs PR links and a PAT.
+
 ### P09 — Conditional improvements
 
 Start each item only when the P08 measurement shows that it is worth the work:
 
-- A warm Joern server pool, if JVM start is a large share of the time.
+- A warm Joern server pool, if JVM start is a large share of the time. After the P08 batch, each
+  language still pays two JVM starts (prepare and the first analyze) and one batch start.
+- The diff-closure scope from a per-language symbol index, with depth and file bounds, and the
+  CPG cache by scope digest (moved from P08), once a large repository shows the CPG build
+  dominating.
+- The first profile in the batch too, with a prepare-only step, which saves one more analyze JVM.
 - A base-snapshot scan and the `pre_existing` label, with the base result cached by base SHA.
 - `GET /pr-scans/{id}/compare/{other}` and the delta to the previous push in the result.
 - An outbound webhook when a run is final.

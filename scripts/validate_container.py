@@ -346,7 +346,7 @@ def main():
                         "joern-javascript",
                         "joern-typescript",
                     }
-                    else 4
+                    else 5
                     if args.suite == "joern-pr-scan"
                     else 22
                     if args.suite == "joern-csharp"

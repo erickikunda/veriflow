@@ -826,6 +826,7 @@ class Service:
                 resume=output.exists(),
                 hooks=Hooks(),
                 skip_without_marker=self.settings.discovery_skip_without_marker,
+                batch_profiles=self.settings.batch_profiles,
             )
             state = result["state"]
             error = (result.get("failure") or {}).get("error")

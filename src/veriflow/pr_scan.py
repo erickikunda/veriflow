@@ -20,7 +20,6 @@ from veriflow.csv_pipeline import (
     export,
     preflight,
     safe_error,
-    scan_profiles,
 )
 from veriflow.domain import VeriFlowError
 from veriflow.github_pr import (
@@ -89,6 +88,106 @@ def plan_profiles(support, store=None):
 
 
 DISCOVERY_ONLY = "llm_discovery_only"
+TIMING_STAGES = (
+    ("acquire", ("acquire",)),
+    ("import", ("import",)),
+    ("scan", ("scan ", "batch ")),
+    ("llm_discovery", ("llm-discovery ",)),
+    ("triage", ("triage ",)),
+    ("export", ("export ",)),
+)
+
+
+def timing(steps):
+    """Seconds by stage from the step log; scan and triage sum their profiles."""
+    totals = dict.fromkeys([name for name, _ in TIMING_STAGES], 0.0)
+    for step in steps:
+        for name, prefixes in TIMING_STAGES:
+            if step["step"] == prefixes[0] or step["step"].startswith(prefixes):
+                totals[name] += step.get("duration_seconds") or 0.0
+    return {name: round(value, 3) for name, value in totals.items()}
+
+
+def reusable(store, previous, language, binding, options):
+    """True when scan_one would reuse the previous attempt of this profile."""
+    from veriflow.csv_pipeline import USABLE, attempt_state
+
+    prior = previous.get((language, binding.name))
+    if prior is None:
+        return False
+    status, count, digest = attempt_state(store, prior, with_digest=True)
+    return (
+        status in USABLE
+        and digest == binding.query_sha256
+        and not (count == 0 and options.rescan_empty)
+    )
+
+
+def scan_planned(store, run_id, plan, options, log, entries, batch=True):
+    """Scan the plan; for each language, the first profile builds the shared CPG, then one
+    Joern JVM runs the queries of the other batchable profiles against it.
+
+    Each profile keeps its own attempt and report. A batch failure, or a query that wrote
+    nothing, leaves that profile to its own analyze run.
+    """
+    from veriflow import joern_batch
+    from veriflow.csv_pipeline import USABLE, prior_attempts, scan_one
+
+    previous = prior_attempts(store, run_id)
+    groups = {}
+    for language, profile in plan:
+        groups.setdefault(language, []).append(profile)
+    for language, profiles in groups.items():
+        bindings = {p: joern_profiles.binding(language, p, store) for p in profiles}
+        first = scan_one(store, run_id, language, profiles[0], options, log, entries, previous)
+        candidates = [
+            p
+            for p in profiles[1:]
+            if joern_batch.batchable(bindings[p])
+            and not reusable(store, previous, language, bindings[p], options)
+        ]
+        outputs = {}
+        if (
+            batch
+            and options.share_cpg
+            and len(candidates) >= 2
+            and first.get("attempt_id")
+            and first.get("analysis_status") in USABLE
+        ):
+            with store.transaction() as session:
+                prepared = session.get(ScanAttempt, first["attempt_id"]).report.get(
+                    "prepared_input", {}
+                )
+            shared = prepared.get("shared_cpg") or {}
+            if shared.get("cpg_sha256"):
+                with log.step(f"batch {language}", profiles=len(candidates)) as record:
+                    try:
+                        outputs, info = joern_batch.run_batch(
+                            store,
+                            options.joern_home,
+                            prepared["path"],
+                            shared["cpg_sha256"],
+                            [bindings[p] for p in candidates],
+                            options.query_timeout,
+                            options.joern_heap_mb,
+                        )
+                        record.update(state=info["state"], fell_back=info.get("fell_back", []))
+                    except VeriFlowError as exc:
+                        record.update(status="failed", error=safe_error(exc))
+        for profile in profiles[1:]:
+            scan_one(
+                store,
+                run_id,
+                language,
+                profile,
+                options,
+                log,
+                entries,
+                previous,
+                outputs.get(bindings[profile].name),
+            )
+
+
 LLM_ROUTES = {"deterministic_and_llm", "llm_only"}
 
 
@@ -610,6 +709,7 @@ def scan_pull_request(
     resume=False,
     hooks=None,
     skip_without_marker=True,
+    batch_profiles=True,
 ):
     """Acquire, import, scan, discover and triage one pull request; write result.json.
 
@@ -731,7 +831,7 @@ def scan_pull_request(
         if not options.unmetered:
             with log.step("budget", run_id=veriflow_run_id):
                 set_budget(store, veriflow_run_id, options.budget_micro_usd, options.max_requests)
-        scan_profiles(store, veriflow_run_id, plan, options, log, entries)
+        scan_planned(store, veriflow_run_id, plan, options, log, entries, batch_profiles)
         hooks.check_cancel()
         if discovery_wanted:
             discover_diff(
@@ -855,6 +955,7 @@ def scan_pull_request(
         "cancelled" if cancelled else run_state(support, result["coverage_gaps"], failure)
     )
     result["stages"] = stage_view(log.steps)
+    result["timing"] = timing(log.steps)
     result["duration_seconds"] = round(time.monotonic() - started, 3)
     (output / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     log.end_repo()

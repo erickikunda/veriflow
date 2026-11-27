@@ -186,6 +186,8 @@ class Service(StrictModel):
     discovery_skip_without_marker: bool = True
     # Reuse a stored decision for identical evidence; the evidence gate still runs on it.
     verdict_cache: bool = True
+    # Run the other profiles of a language in one Joern JVM against the shared CPG.
+    batch_profiles: bool = True
     check_connectivity: bool = True
 
 

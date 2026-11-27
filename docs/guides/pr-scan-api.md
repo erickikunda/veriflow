@@ -1,4 +1,4 @@
-# PR scan API: operator guide (P07 baseline)
+# PR scan API: operator guide (P08 baseline)
 
 This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
 and the routes. P10 completes it with the container image and the production limits. The API
@@ -58,6 +58,9 @@ a token. A field called `token` is refused.
   cache breakpoints. Cache tokens that a provider reports without a configured price keep the
   full reservation. `GET /v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` shows a token's calls, cache
   hits, tokens and recorded charges by day.
+- `"batch_profiles": true` (the default) runs the second and later profiles of a language in
+  one Joern JVM against the shared CPG. Each profile still has its own attempt and report, and
+  any batch problem falls back to separate runs. The result's `timing` gives seconds by stage.
 
 ## 3. Create API tokens
 

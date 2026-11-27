@@ -1,5 +1,17 @@
 # Implementation progress through Slice 165
 
+## PR scan P08 — Batched profiles and timings
+
+[PR scan P08](pr-scan-p08.md) first measured real Joern 4.0.625 on the host. For the Java
+fixture, each profile's analyze took about 3 s, mostly JVM start; six profiles took 24.9 s. Now
+the first profile of a language builds the shared CPG, and one batch JVM runs the queries of the
+other batchable profiles. Each query is wrapped with a no-op `importCpg` and its own error
+capture. Each profile keeps its own attempt, checked by CPG and query digest, and falls back to
+its own run on any mismatch. Six profiles now take 12.4 s with identical output, and
+`result.timing` gives seconds by stage. The native PR-scan cases (now 5) pass on the host. The
+diff-closure scope and the scope-digest CPG cache moved to P09. Measurement on real pull
+requests is still open.
+
 ## PR scan P07 — Triage cost controls
 
 [PR scan P07](pr-scan-p07.md) adds a verdict cache (migration `0015`). The key is a digest of

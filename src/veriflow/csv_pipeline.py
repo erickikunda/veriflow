@@ -421,8 +421,11 @@ def scan_profiles(store, run_id, plan, options, log, profiles, on_done=None, sto
             on_done(entry)
 
 
-def scan_one(store, run_id, language, profile, options, log, profiles, previous):
-    """Scan or reuse one (language, profile) pair; returns its final entry."""
+def scan_one(store, run_id, language, profile, options, log, profiles, previous, precomputed=None):
+    """Scan or reuse one (language, profile) pair; returns its final entry.
+
+    precomputed is a joern_batch output for this profile; it replaces only the analyze stage.
+    """
     name = profile or "default"
     entry = {
         "language": language,
@@ -475,6 +478,7 @@ def scan_one(store, run_id, language, profile, options, log, profiles, previous)
                         share_cpg=options.share_cpg,
                         heap_mb=options.joern_heap_mb,
                         pause_worker=options.overlap_scan_triage,
+                        **({"precomputed": precomputed} if precomputed is not None else {}),
                     ),
                 )
             except Exception as exc:

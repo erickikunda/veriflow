@@ -112,6 +112,15 @@ def main():
         ),
         ("fixed", [CONTROLLER], fixed, {}, "completed", [], 0),
         (
+            "batched-profiles",
+            [CONTROLLER],
+            vulnerable,
+            {"cwes": ["CWE-89", "CWE-22", "CWE-918"], "cwe_mode": "replace"},
+            "completed",
+            ["in_diff"],
+            1,
+        ),
+        (
             "unsupported-only",
             [CONTROLLER],
             vulnerable,
@@ -144,6 +153,10 @@ def main():
                 and len(models) == triaged
                 and result["security_verdict"] == "not_adjudicated"
             )
+            if name == "batched-profiles":
+                # Three profiles, one shared CPG, and one batch JVM for the second and third.
+                stages = [stage["name"] for stage in result["stages"]]
+                passed = passed and len(result["profiles"]) == 3 and "batch java" in stages
             results.append(
                 dict(
                     name=name,
@@ -153,6 +166,7 @@ def main():
                     triaged=len(models),
                     failure=result.get("failure"),
                     seconds=result["duration_seconds"],
+                    timing=result.get("timing"),
                 )
             )
             (root / "case-results.json").write_text(json.dumps(results, indent=2))

@@ -241,6 +241,7 @@ def discover(
     share_cpg=False,
     heap_mb=2048,
     pause_worker=False,
+    precomputed=None,
 ):
     """Explicit local opt-in; caller supplies trusted tools, never repository scripts.
 
@@ -248,6 +249,8 @@ def discover(
     share_cpg, profiles of one snapshot and language reuse one checked source copy and CPG.
     With pause_worker, other threads of this process may take the worker lock while prepare and
     analyze run; everything they produce is checked again before the attempt is stored.
+    With precomputed (from joern_batch), the analyze output of this exact query on this exact
+    shared CPG is taken from a batch run; any mismatch runs analyze as usual.
     """
     language = language or ("csharp" if repair_dir is not None else "java")
     if language not in SUFFIXES or (language == "csharp") != (repair_dir is not None):
@@ -495,24 +498,48 @@ def discover(
                     built_by_attempt=published["built_by_attempt"],
                 )
             active_stage = enter("analyze")
-            with paused():
-                stage(
-                    [
-                        str(home / "joern"),
-                        f"-J-Xmx{heap}",
-                        "--script",
-                        str(query),
-                        "--param",
-                        f"cpgFile={cpg}",
-                        "--param",
-                        f"outFile={root / 'flows.json'}",
-                    ]
-                    + endpoint_args,
-                    root,
-                    "analyze",
-                    timeout,
-                    **stage_options,
-                )
+            batched = (
+                precomputed
+                if precomputed is not None
+                and shared is not None
+                and published is not None
+                and published["cpg_sha256"] == precomputed["cpg_sha256"]
+                and query_digest == precomputed["query_sha256"]
+                and not endpoint_args
+                else None
+            )
+            if precomputed is not None and batched is None:
+                report["batched_analysis_rejected"] = True
+            if batched is not None:
+                with Path(batched["path"]).open("rb") as handle:
+                    native = handle.read(MAX_SARIF_BYTES + 1)
+                if len(native) > MAX_SARIF_BYTES:
+                    raise VeriFlowError("Joern output exceeds 16 MiB")
+                (root / "flows.json").write_bytes(native)
+                report["batched_analysis"] = {
+                    "batch_sha256": batched["batch_sha256"],
+                    "batch_root": batched["batch_root"],
+                    "cpg_sha256": batched["cpg_sha256"],
+                }
+            else:
+                with paused():
+                    stage(
+                        [
+                            str(home / "joern"),
+                            f"-J-Xmx{heap}",
+                            "--script",
+                            str(query),
+                            "--param",
+                            f"cpgFile={cpg}",
+                            "--param",
+                            f"outFile={root / 'flows.json'}",
+                        ]
+                        + endpoint_args,
+                        root,
+                        "analyze",
+                        timeout,
+                        **stage_options,
+                    )
             active_stage = enter("normalize_and_verify")
             verified_source(store, run_id)
             for record in prepared:
