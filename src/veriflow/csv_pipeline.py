@@ -619,9 +619,11 @@ def send(adapter, body, on_retry=None):
 
 
 def triage_candidates(
-    store, run_id, entry, options, adapter, log, name, states, breaker, timing=None
+    store, run_id, entry, options, adapter, log, name, states, breaker, timing=None, only=None
 ):
     """Triage each candidate with the gate matching its origin; returns a stop reason.
+
+    only, when given, is the set of fingerprints to triage; every other candidate is skipped.
 
     Bundles, reservations and results stay on this thread, in fingerprint order. Only provider
     calls run on the pool, at most options.triage_concurrency at a time. After a stop, no new
@@ -706,6 +708,8 @@ def triage_candidates(
     with ThreadPoolExecutor(options.triage_concurrency, thread_name_prefix="triage") as pool:
         try:
             for fingerprint in fingerprints(store, entry["attempt_id"]):
+                if only is not None and fingerprint not in only:
+                    continue
                 while len(in_flight) >= options.triage_concurrency:
                     settle(wait(in_flight, return_when=FIRST_COMPLETED).done)
                 if breaker.tripped:
@@ -804,7 +808,7 @@ class TriageStage:
     def __exit__(self, *exc):
         return self.flight.__exit__(*exc)
 
-    def add(self, entry):
+    def add(self, entry, only=None):
         self.stopped, states = triage_profile(
             self.store,
             self.run_id,
@@ -814,6 +818,8 @@ class TriageStage:
             self.log,
             self.breaker,
             self.stopped,
+            # The CSV path passes no filter, so its call stays exactly as before.
+            **({} if only is None else {"only": only}),
         )
         self.totals.update(states or {})
 
@@ -914,9 +920,9 @@ def sweep_interrupted(store, run_id, log):
         pass
 
 
-def triage_profile(store, run_id, entry, options, adapter, log, breaker, stopped):
+def triage_profile(store, run_id, entry, options, adapter, log, breaker, stopped, only=None):
     """Triage one profile entry in place; returns the stop reason and the states to total."""
-    if entry.get("status") != "scanned" or not entry.get("candidate_count"):
+    if entry.get("status") != "scanned" or not entry.get("candidate_count") or only == set():
         return stopped, None
     name = f"triage {entry['language']}/{entry['discovery_profile']}"
     reason = stopped or breaker.reason
@@ -932,7 +938,17 @@ def triage_profile(store, run_id, entry, options, adapter, log, breaker, stopped
             # every quoted file is still hashed against the manifest as it is read.
             with verification_scope():
                 stopped = triage_candidates(
-                    store, run_id, entry, options, adapter, log, name, states, breaker, timing
+                    store,
+                    run_id,
+                    entry,
+                    options,
+                    adapter,
+                    log,
+                    name,
+                    states,
+                    breaker,
+                    timing,
+                    only,
                 )
         except Exception as exc:
             entry["triage"] = {

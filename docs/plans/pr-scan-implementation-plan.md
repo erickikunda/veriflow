@@ -535,7 +535,11 @@ a configured test repository, skipped without a token.
 **Work.** `pr_scan.py` and `veriflow pr-scan URL [--cwe ...] [--cwe-mode add|replace]`. Plan
 the profiles from changed languages and effective CWEs. Run Joern with `scan_one`, run the
 current LLM discovery and triage, add the relevance label and the location key, and write the
-result JSON of section 7. Full snapshot scope in this slice.
+result JSON of section 7. Full snapshot scope in this slice. As built: Joern-to-Joern dedup
+needs the same source and sink (two flows to one sink never share a decision); an LLM
+candidate on a Joern sink with the same CWE merges into the Joern candidate. A language whose
+supported CWEs are all `llm_only` has no scan attempt to anchor LLM discovery, so its discovery
+is recorded as `not_run`; P06 adds a discovery-only attempt.
 
 **Acceptance.** Monkeypatched Joern and replay model: one supported and one unsupported CWE;
 `replace` with only unsupported CWEs gives `no_supported_cwe`; a candidate in the diff and one

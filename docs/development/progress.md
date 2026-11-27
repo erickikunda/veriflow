@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P02 — PR scan orchestrator (CLI)
+
+[PR scan P02](pr-scan-p02.md) adds `veriflow pr-scan`. It resolves the CWE set and checks
+the host classification before any network call. Then it acquires and imports the pull request,
+plans only the profiles of changed languages whose CWE scope meets a supported CWE, and scans
+and runs LLM discovery with the CSV pipeline steps. Each candidate gets a relevance label
+(`in_diff`, `touches_diff`, `outside_diff`) and a location key. Duplicates merge, and only
+relevant candidates with a supported CWE are triaged. `result.json` lists every candidate with
+its unverified model assessment, coverage gaps and costs. 19 tests pass; the new
+`joern-pr-scan` container suite has not run yet.
+
 ## PR scan P01 — GitHub PR resolution and acquisition
 
 [PR scan P01](pr-scan-p01.md) adds `veriflow acquire-pr`. A PR-scan configuration names each

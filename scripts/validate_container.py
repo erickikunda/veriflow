@@ -26,6 +26,7 @@ def main():
             "joern-csharp-advisory",
             "joern-python",
             "joern-pipeline",
+            "joern-pr-scan",
             "joern-flask",
             "joern-flask-advisory",
             "joern-go-http",
@@ -118,6 +119,7 @@ def main():
         results_file = "case-results.json"
     elif args.suite in {
         "joern-pipeline",
+        "joern-pr-scan",
         "joern-flask",
         "joern-flask-advisory",
         "joern-go-http",
@@ -344,6 +346,8 @@ def main():
                         "joern-javascript",
                         "joern-typescript",
                     }
+                    else 4
+                    if args.suite == "joern-pr-scan"
                     else 22
                     if args.suite == "joern-csharp"
                     else 9

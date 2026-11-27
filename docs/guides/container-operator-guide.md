@@ -601,6 +601,23 @@ annotation/sink/route lookalikes remain zero-candidate controls. Exported *-gate
 retain the policy, engine and unknowns. No model calls occur. The same restricted Linux
 runner and deferred bank OCP gate apply.
 
+## PR scan acceptance
+
+```sh
+uv build
+docker build --network=none -f containers/Containerfile.joern-pr-scan \
+  -t veriflow:joern-pr-scan-poc .
+uv run python scripts/validate_container.py work/pr-scan-acceptance \
+  --suite joern-pr-scan --image veriflow:joern-pr-scan-poc
+```
+
+Four cases run `scan_pull_request` with real Joern over the Java fixtures. A local fake GitHub
+in the script answers the pull request, file list and archive requests; no network is used.
+`in-diff` triages one candidate with a replay reply; `outside-diff` lists one candidate and
+triages none; `fixed` finds none; `unsupported-only` (`replace` with CWE-1336) scans nothing
+and ends `no_supported_cwe`. No live model call. This is orchestration acceptance, not a
+qualification of GitHub access or of any profile.
+
 ## Joern Spring replay advisory acceptance
 
 ```sh

@@ -175,6 +175,23 @@ def get_bundle(store, bundle_id):
         return {"bundle_id": bundle.id, **bundle.content}
 
 
+def pinned_sarif(store, attempt):
+    """The attempt's raw SARIF bytes, checked against the digest recorded on the attempt."""
+    raw_path = store.root / "scans" / attempt.id / "results.sarif"
+    if (
+        Path(attempt.report["raw_sarif_path"]).resolve() != raw_path.resolve()
+        or raw_path.is_symlink()
+    ):
+        raise VeriFlowError("Unexpected SARIF artifact path")
+    with raw_path.open("rb") as handle:
+        raw = handle.read(MAX_SARIF_BYTES + 1)
+    if len(raw) > MAX_SARIF_BYTES or hashlib.sha256(raw).hexdigest() != attempt.report.get(
+        "sarif_sha256"
+    ):
+        raise VeriFlowError("SARIF integrity check failed")
+    return raw
+
+
 def build_bundle(store, attempt_id, candidate_fingerprint, envelope=None, window=None):
     store.require_initialized()
     with exclusive_worker(store.root):
@@ -197,18 +214,7 @@ def _build_bundle(store, attempt_id, candidate_fingerprint, envelope=None, windo
         return _build_llm_bundle(
             store, attempt, candidate, run, manifest, tree, candidate_fingerprint, bounds
         )
-    raw_path = store.root / "scans" / attempt.id / "results.sarif"
-    if (
-        Path(attempt.report["raw_sarif_path"]).resolve() != raw_path.resolve()
-        or raw_path.is_symlink()
-    ):
-        raise VeriFlowError("Unexpected SARIF artifact path")
-    with raw_path.open("rb") as handle:
-        raw = handle.read(MAX_SARIF_BYTES + 1)
-    if len(raw) > MAX_SARIF_BYTES or hashlib.sha256(raw).hexdigest() != attempt.report.get(
-        "sarif_sha256"
-    ):
-        raise VeriFlowError("SARIF integrity check failed")
+    raw = pinned_sarif(store, attempt)
     matched = None
     try:
         for sarif_run in json.loads(raw)["runs"]:

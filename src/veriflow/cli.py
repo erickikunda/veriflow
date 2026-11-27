@@ -1842,6 +1842,113 @@ def acquire_pr_command(
     perform(lambda: acquire_pull(pr_url, read_config(config), output))
 
 
+@app.command("pr-scan")
+def pr_scan_command(
+    ctx: typer.Context,
+    pr_url: str,
+    output: Path,
+    config: Annotated[Path, typer.Option(help="PR-scan operator configuration JSON")],
+    advisory_config: Annotated[Path, typer.Option(help="Model config for advisory triage")],
+    joern_home: Annotated[Path, typer.Option(help="Joern installation directory")],
+    cwe: Annotated[list[str] | None, typer.Option(help="Requested CWE; repeat for more")] = None,
+    cwe_mode: Annotated[str, typer.Option(help="add (to the defaults) or replace")] = "add",
+    triage_scope: Annotated[
+        str, typer.Option(help="relevant (candidates touching the diff) or all")
+    ] = "relevant",
+    replay: Annotated[Path | None, typer.Option(help="Replay response for a replay config")] = None,
+    llm_discovery: Annotated[
+        bool, typer.Option(help="Also run additive LLM discovery for eligible languages")
+    ] = False,
+    llm_discovery_config: Annotated[
+        Path | None, typer.Option(help="Discovery model config; default --advisory-config")
+    ] = None,
+    llm_discovery_replay: Path | None = None,
+    unmetered: Annotated[
+        bool, typer.Option(help="Bypass every budget check; charges are still recorded")
+    ] = True,
+    budget_micro_usd: Annotated[
+        int | None, typer.Option(min=0, help="Per-run budget; required with --no-unmetered")
+    ] = None,
+    max_requests: Annotated[int | None, typer.Option(min=0, max=10000)] = None,
+    triage_concurrency: Annotated[
+        int, typer.Option(min=1, max=32, help="Provider triage calls in flight at one time")
+    ] = 4,
+    joern_repair_dir: Path | None = None,
+    rust_home: Path | None = None,
+    extraction_timeout: Annotated[int, typer.Option(min=1, max=3600)] = 300,
+    query_timeout: Annotated[int, typer.Option(min=1, max=3600)] = 600,
+    joern_heap_mb: Annotated[
+        int, typer.Option(min=1024, max=262144, help="Heap of each Joern JVM, in MB")
+    ] = 2048,
+    check_connectivity: Annotated[
+        bool, typer.Option(help="Probe live provider endpoints before any scan work")
+    ] = True,
+):
+    """Acquire, scan, discover and triage one GitHub pull request; candidates, never verdicts."""
+    from veriflow.csv_pipeline import PipelineOptions
+    from veriflow.llm_discovery import load_options
+    from veriflow.models import ReplayAdapter, live_adapter
+    from veriflow.models import read_config as read_model_config
+    from veriflow.pr_scan import scan_pull_request
+    from veriflow.pr_scan_config import read_config as read_pr_config
+
+    outcome = {}
+
+    def operation():
+        if unmetered and (budget_micro_usd is not None or max_requests is not None):
+            raise VeriFlowError("Budget options require --no-unmetered")
+        model = read_model_config(advisory_config)
+        if model.provider == "replay":
+            if replay is None:
+                raise VeriFlowError("Replay policy requires --replay RESPONSE_JSON")
+            adapter = ReplayAdapter(replay)
+        else:
+            if replay is not None:
+                raise VeriFlowError("A live policy cannot use a replay fixture")
+            adapter = live_adapter(model)
+        options = PipelineOptions(
+            config=model,
+            adapter=adapter,
+            joern_home=joern_home,
+            joern_repair_dir=joern_repair_dir,
+            rust_home=rust_home,
+            unmetered=unmetered,
+            discovery=load_options(
+                llm_discovery,
+                llm_discovery_replay,
+                "pr-scan" if llm_discovery else None,
+                8,
+                (llm_discovery_config or advisory_config) if llm_discovery else None,
+                unmetered=unmetered,
+            ),
+            extraction_timeout=extraction_timeout,
+            query_timeout=query_timeout,
+            budget_micro_usd=budget_micro_usd,
+            max_requests=max_requests,
+            check_connectivity=check_connectivity,
+            triage_concurrency=triage_concurrency,
+            joern_heap_mb=joern_heap_mb,
+        )
+        ctx.obj.initialize()
+        outcome.update(
+            scan_pull_request(
+                ctx.obj,
+                pr_url,
+                read_pr_config(config),
+                options,
+                output,
+                cwes=cwe,
+                cwe_mode=cwe_mode,
+                triage_scope=triage_scope,
+            )
+        )
+        return outcome
+
+    perform(operation)
+    if outcome.get("state") == "failed":
+        raise typer.Exit(1)
+
+
 @app.command("acquire-git-csv")
 def acquire_git_csv_command(
     manifest: Path,
