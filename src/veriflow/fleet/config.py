@@ -147,6 +147,26 @@ class DatabaseSettings(Strict):
     idle_in_transaction_timeout_ms: int = Field(default=10_000, ge=100, le=600_000)
 
 
+class QueueSettings(Strict):
+    """Lease, retry and fairness bounds for the job queue."""
+
+    lease_seconds: int = Field(default=120, ge=10, le=3600)
+    backoff_base_seconds: int = Field(default=30, ge=1, le=3600)
+    backoff_max_seconds: int = Field(default=900, ge=1, le=86_400)
+    max_active_per_tenant: int = Field(default=20, ge=1, le=10_000)
+    max_active_per_pool: int = Field(default=50, ge=1, le=10_000)
+    # A waiting job gains one priority point per this many seconds, so none starves.
+    aging_seconds: int = Field(default=60, ge=1, le=86_400)
+    claim_candidates: int = Field(default=20, ge=1, le=200)
+    reconcile_batch: int = Field(default=100, ge=1, le=10_000)
+
+    @model_validator(mode="after")
+    def backoff_ordered(self):
+        if self.backoff_base_seconds > self.backoff_max_seconds:
+            raise ValueError("backoff_base_seconds exceeds backoff_max_seconds")
+        return self
+
+
 EnvName = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
 
 
@@ -159,6 +179,7 @@ class FleetConfig(Strict):
     database_url_env: EnvName
     migration_database_url_env: EnvName | None = None
     database: DatabaseSettings = DatabaseSettings()
+    queue: QueueSettings = QueueSettings()
     artifact_backend: ArtifactBackend
     tenants: tuple[OpaqueId, ...] = Field(min_length=1, max_length=1000)
     bindings: tuple[Binding, ...] = Field(max_length=10_000)

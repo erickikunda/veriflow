@@ -1,6 +1,6 @@
 # Fleet operations
 
-Status: covers fleet slices F00–F02. The fleet has a database schema and its migration
+Status: covers fleet slices F00–F03. The fleet has a database schema and its migration
 lifecycle; it has no API, worker or UI yet. Local `veriflow` commands do not use any of this.
 
 ## Install
@@ -66,6 +66,18 @@ schema. Errors name the cause and an error type; they never print the URL or cre
 Every connection gets a bounded pool and per-session deadlines from `database` in the
 configuration: `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout`
 (defaults 5 s, 2 s and 10 s), and a connect timeout.
+
+## Queue settings
+
+`queue` in the fleet configuration bounds the job queue (defaults in brackets): `lease_seconds`
+[120], `backoff_base_seconds` [30], `backoff_max_seconds` [900], `max_active_per_tenant` [20],
+`max_active_per_pool` [50], `aging_seconds` [60], `claim_candidates` [20], `reconcile_batch`
+[100]. A worker must heartbeat well inside `lease_seconds`; a missed lease is closed by
+reconciliation and the job retries after backoff, with a new attempt generation.
+
+Dispatch can be set to `suspended` or `draining` for the whole fleet or one tenant. Both stop new
+claims; running work continues until it finishes or its lease expires. Every change is versioned
+and audited. The admin route arrives in F13; the service method exists now.
 
 ## Backup
 

@@ -14,7 +14,7 @@ from veriflow.fleet.config import FleetConfig
 
 EXAMPLE = Path(__file__).parents[1] / "examples" / "fleet-config.json"
 # Tables that are not tenant data, or whose tenant is optional by design.
-TENANT_EXEMPT = {"tenants", "configuration_audits"}
+TENANT_EXEMPT = {"tenants", "configuration_audits", "dispatch_controls"}
 
 
 def scripts():
@@ -27,7 +27,7 @@ def test_history_is_linear_and_head_matches_the_release():
     directory = scripts()
     assert directory.get_heads() == [persistence.HEAD]
     chain = [script.revision for script in directory.walk_revisions()]
-    assert chain == ["f0002", "f0001"]
+    assert chain == ["f0003", "f0002", "f0001"]
     assert directory.get_revision("f0001").down_revision is None
 
 

@@ -4,12 +4,11 @@ from dataclasses import dataclass
 from typing import BinaryIO, Protocol
 
 from veriflow.fleet.contracts import (
-    AttemptRecord,
     FailureCategory,
     ProgressUpdate,
     ResultManifest,
 )
-from veriflow.fleet.schemas import ClaimResponse
+from veriflow.fleet.schemas import ClaimResponse, CompleteResponse, HeartbeatResponse
 
 
 @dataclass(frozen=True)
@@ -35,11 +34,11 @@ class JobStore(Protocol):
         """The claimed job, or None when no work is eligible (HTTP 204, not an error)."""
         ...
 
-    def heartbeat(self, authority: Authority) -> AttemptRecord: ...
+    def heartbeat(self, authority: Authority) -> HeartbeatResponse: ...
 
     def progress(self, authority: Authority, updates: list[ProgressUpdate]) -> int: ...
 
-    def complete(self, authority: Authority, manifest: ResultManifest) -> str: ...
+    def complete(self, authority: Authority, manifest: ResultManifest) -> CompleteResponse: ...
 
     def fail(self, authority: Authority, category: FailureCategory, reason_code: str) -> None: ...
 

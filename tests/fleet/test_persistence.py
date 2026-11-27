@@ -35,7 +35,7 @@ def insert(connection, table, **values):
     connection.execute(text(f"INSERT INTO fleet.{table} ({columns}) VALUES ({marks})"), params)
 
 
-def seed(connection, tenant="tenant-a", suffix="a"):
+def seed(connection, tenant="tenant-a", suffix="a", job_input=True):
     """One full chain for a tenant: policy, version, submission, item, scan, job, attempt."""
     insert(connection, "tenants", tenant_id=tenant)
     insert(
@@ -109,11 +109,11 @@ def seed(connection, tenant="tenant-a", suffix="a"):
         effective_policy={},
         desired_state="active",
     )
-    job(connection, tenant, f"scan-{suffix}", f"job-{suffix}")
+    job(connection, tenant, f"scan-{suffix}", f"job-{suffix}", with_input=job_input)
     attempt(connection, tenant, f"job-{suffix}", f"att-{suffix}")
 
 
-def job(connection, tenant, scan, job_id, **changes):
+def job(connection, tenant, scan, job_id, with_input=True, **changes):
     values = dict(
         job_id=job_id,
         tenant_id=tenant,
@@ -127,6 +127,8 @@ def job(connection, tenant, scan, job_id, **changes):
         retry_limit=2,
         execution_epoch=1,
     )
+    if with_input:
+        values["input"] = {}
     insert(connection, "jobs", **(values | changes))
 
 
@@ -195,13 +197,16 @@ def test_upgrade_and_restart_preserve_data(fleet_db):
     migrated(fleet_db, "f0001")
     runtime = fleet_db.engine(fleet_db.runtime)
     with runtime.begin() as connection:
-        seed(connection)
+        # Before f0003 jobs have no input column.
+        seed(connection, job_input=False)
     migrated(fleet_db)
     # A restart is a new pool with new connections.
     restarted = fleet_db.engine(fleet_db.runtime)
     with restarted.connect() as connection:
         assert connection.execute(text("SELECT scan_id FROM fleet.scans")).scalar() == "scan-a"
         assert connection.execute(text("SELECT count(*) FROM fleet.attempts")).scalar() == 1
+        # f0003 backfilled an empty input document; it never guesses a source.
+        assert connection.execute(text("SELECT input FROM fleet.jobs")).scalar() == {}
     assert persistence.check_schema(restarted) == persistence.HEAD
 
 

@@ -1,5 +1,17 @@
 # Implementation progress through Slice 165
 
+## Fleet F03 — Queue, leases, events and reconciliation
+
+[Fleet F03](fleet-f03.md) adds `QueueService`, the one transition layer for fleet jobs: fair
+claims (fewest running jobs per tenant first, then priority with aging) under tenant and pool
+caps and dispatch controls; leases checked with database time after locks; heartbeat,
+completion and failure fenced by owner, generation, epoch and a live lease; one result per job
+and epoch with idempotent retries; bounded retries with backoff to `dead`; reconciliation of
+expired leases in per-item transactions safe for several replicas; and audited pause, resume,
+cancel and retry with idempotent receipts and versions. Migration `f0003` adds job inputs and
+dispatch controls. 39 tests on real PostgreSQL cover the plan's races, including a killed
+controller and a SIGKILLed worker. No worker, artifact transfer or API route exists yet.
+
 ## Fleet F02 — PostgreSQL persistence and migration lifecycle
 
 [Fleet F02](fleet-f02.md) adds the fleet PostgreSQL schema in its own `fleet` schema and

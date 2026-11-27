@@ -29,7 +29,7 @@ from veriflow.domain import VeriFlowError
 
 SCHEMA = "fleet"
 VERSION_TABLE = "fleet_alembic_version"
-HEAD = "f0002"
+HEAD = "f0003"
 ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 metadata = MetaData(schema=SCHEMA)
 Json = JSONB()
@@ -229,6 +229,8 @@ Table(
     ts("eligible_at", now=True),
     ident("resource_class", 40),
     Column("required_capabilities", Json, nullable=False),
+    # The stage input a claim hands out: an approved source, or a verified archive.
+    Column("input", Json, nullable=False),
     Column("retry_limit", SmallInteger, nullable=False),
     Column("attempts_used", Integer, nullable=False, server_default=text("0")),
     Column("execution_epoch", Integer, nullable=False),
@@ -559,6 +561,28 @@ Table(
     CheckConstraint("scope IN ('fleet', 'tenant')", name="ck_audits_scope"),
     CheckConstraint("(scope = 'tenant') = (tenant_id IS NOT NULL)", name="ck_audits_tenant"),
     Index("ix_audits_tenant_time", "tenant_id", "occurred_at"),
+)
+
+
+# f0003: dispatch control for claims.
+
+Table(
+    "dispatch_controls",
+    metadata,
+    # "fleet" or "tenant:<tenant_id>"; one row per scope.
+    ident("control_key", 80, primary_key=True),
+    ident("scope", 16),
+    ident("tenant_id", nullable=True),
+    ident("mode", 16),
+    Column("version", Integer, nullable=False),
+    Column("reason", String(500), nullable=False),
+    ident("changed_by", 128),
+    ts("changed_at", now=True),
+    fk(["tenant_id"], "tenants", ["tenant_id"], "fk_dispatch_tenant"),
+    CheckConstraint("scope IN ('fleet', 'tenant')", name="ck_dispatch_scope"),
+    CheckConstraint("mode IN ('normal', 'suspended', 'draining')", name="ck_dispatch_mode"),
+    CheckConstraint("(scope = 'tenant') = (tenant_id IS NOT NULL)", name="ck_dispatch_tenant"),
+    CheckConstraint("version >= 1", name="ck_dispatch_version"),
 )
 
 
