@@ -1,4 +1,4 @@
-# PR scan API: operator guide (P04 baseline)
+# PR scan API: operator guide (P05 baseline)
 
 This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
 and the routes. P10 completes it with the container image and the production limits. The API
@@ -125,9 +125,29 @@ the model's citations, the row says `abstained (evidence gate)` and the model te
 Model and repository text is made inert: HTML and Markdown are escaped, and mentions, issue
 references, URLs and commit-like hex become code spans. The comment holds no source text.
 
-## 7. What this does not do yet
+## 7. GitHub Actions OIDC
 
-- No GitHub Action or OIDC (P05).
+A workflow can authenticate with its GitHub OIDC token in place of an API token. The server
+checks the RS256 signature against the host issuer's published keys, the issuer, the audience,
+`exp`, `iat` and `nbf` (60 s leeway), and the `repository` claim. The principal may scan **only
+the repository named in the token**, and only if that repository matches one of `repositories`.
+
+```json
+{"web_host": "github.com", "token_env": "VERIFLOW_GITHUB_COM_PAT", "classification": "internal",
+ "comments_enabled": true,
+ "oidc": {"repositories": ["github.com/octo/*"], "audience": "veriflow", "may_comment": true}}
+```
+
+- Issuers: `https://token.actions.githubusercontent.com` (github.com),
+  `https://{host}/_services/token` (Enterprise Server), `https://token.actions.{sub}.ghe.com`
+  (Enterprise Cloud). Set `oidc.issuer` to override.
+- The key location must be on the issuer's host. Keys are cached for 10 minutes; an unknown key
+  ID refetches at most once a minute.
+- Each repository becomes a principal named `oidc host/owner/repo` in `api-token-list`.
+  `api-token-disable` on it blocks that repository's workflows.
+- Developers follow [the GitHub Action guide](pr-scan-github-action.md).
+
+## 8. What this does not do yet
 - No diff-closure scope, verdict cache or prompt caching (P06–P08).
 - `/v1/ready` checks that each PAT is present and well formed; it does not ask GitHub.
 - A request body without `Content-Length` (chunked) is not bounded by the API; bound it at the

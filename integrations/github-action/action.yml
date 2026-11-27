@@ -1,0 +1,86 @@
+name: VeriFlow PR scan
+description: >-
+  Ask a VeriFlow server to scan this pull request for the configured CWEs. The server posts one
+  comment with candidates and unverified model assessments; this action never checks out or
+  runs pull request code.
+inputs:
+  api-url:
+    description: Base URL of the VeriFlow API, for example https://veriflow.example.com
+    required: true
+  api-token:
+    description: A VeriFlow API token. Leave empty to use GitHub OIDC (needs id-token write).
+    required: false
+    default: ""
+  oidc-audience:
+    description: OIDC audience that the VeriFlow server accepts
+    required: false
+    default: veriflow
+  cwes:
+    description: Extra CWEs, separated by spaces, for example "CWE-79 CWE-918"
+    required: false
+    default: ""
+  cwe-mode:
+    description: add (to the server defaults) or replace
+    required: false
+    default: add
+  comment:
+    description: Ask the server to post or update its PR comment (true or false)
+    required: false
+    default: "true"
+  wait-minutes:
+    description: How long to wait for the scan; the scan goes on on the server after that
+    required: false
+    default: "20"
+  fail-on:
+    description: never, needs-review (a review signal, not a verdict) or scan-error
+    required: false
+    default: never
+  include-drafts:
+    description: Scan draft pull requests too (true or false)
+    required: false
+    default: "false"
+  command:
+    description: The comment command that starts an on-demand scan
+    required: false
+    default: /veriflow scan
+  allowed-associations:
+    description: Comment authors who may start a scan, by author_association
+    required: false
+    default: OWNER,MEMBER,COLLABORATOR
+outputs:
+  run-id:
+    description: The VeriFlow run ID
+    value: ${{ steps.scan.outputs.run-id }}
+  state:
+    description: The run state when the action ended
+    value: ${{ steps.scan.outputs.state }}
+  candidates:
+    description: Number of candidates in the result
+    value: ${{ steps.scan.outputs.candidates }}
+  needs-review:
+    description: Number of gate-passed candidates with the model assessment needs_review
+    value: ${{ steps.scan.outputs.needs-review }}
+  comment-url:
+    description: URL of the VeriFlow PR comment, when it was written
+    value: ${{ steps.scan.outputs.comment-url }}
+  result-url:
+    description: API URL of the full result JSON
+    value: ${{ steps.scan.outputs.result-url }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        VERIFLOW_API_URL: ${{ inputs.api-url }}
+        VERIFLOW_API_TOKEN: ${{ inputs.api-token }}
+        VERIFLOW_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        VERIFLOW_CWES: ${{ inputs.cwes }}
+        VERIFLOW_CWE_MODE: ${{ inputs.cwe-mode }}
+        VERIFLOW_COMMENT: ${{ inputs.comment }}
+        VERIFLOW_WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        VERIFLOW_FAIL_ON: ${{ inputs.fail-on }}
+        VERIFLOW_INCLUDE_DRAFTS: ${{ inputs.include-drafts }}
+        VERIFLOW_COMMAND: ${{ inputs.command }}
+        VERIFLOW_ALLOWED_ASSOCIATIONS: ${{ inputs.allowed-associations }}
+      run: python3 "${{ github.action_path }}/veriflow_action.py"

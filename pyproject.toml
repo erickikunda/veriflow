@@ -33,6 +33,7 @@ gcs = [
     "google-cloud-storage>=3.4,<4",
 ]
 api = [
+    "cryptography>=45,<51",
     "fastapi>=0.162,<1",
     "uvicorn>=0.54,<1",
 ]

@@ -16,6 +16,23 @@ HOSTNAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+
 TOKEN = re.compile(r"[\x21-\x7e]{8,255}")
 ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 GITHUB_COM = "github.com"
+ISSUER = re.compile(r"https://[a-z0-9.-]+(/[A-Za-z0-9._/-]*)?")
+PATTERN = re.compile(r"[a-z0-9.-]+/(?:\*|[a-z0-9][a-z0-9_-]{0,38})/(?:\*|[a-z0-9._*-]{1,100})")
+
+
+def check_patterns(patterns):
+    """Lowercase host/owner/repo patterns; owner and repo may be *, owner * needs repo *."""
+    if not patterns or len(patterns) > 50:
+        raise VeriFlowError("A token needs 1-50 repository patterns")
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not PATTERN.fullmatch(pattern):
+            raise VeriFlowError(
+                "Repository patterns are host/owner/repo in lowercase; owner and repo may be *"
+            )
+        _, owner, repo = pattern.split("/")
+        if owner == "*" and repo != "*":
+            raise VeriFlowError("A pattern with owner * must also use repo *")
+    return sorted(set(patterns))
 
 
 def ghe_cloud(host):
@@ -42,6 +59,31 @@ class Limits(StrictModel):
     on_limit: Literal["fail", "truncate"] = "fail"
 
 
+class Oidc(StrictModel):
+    """GitHub Actions OIDC for one host: a workflow may scan only its own repository."""
+
+    repositories: Annotated[list[str], Field(min_length=1, max_length=50)]
+    audience: Annotated[str, Field(min_length=1, max_length=200)] = "veriflow"
+    issuer: str | None = None
+    may_comment: bool = False
+    rate_limit_per_minute: Annotated[int, Field(ge=1, le=10_000)] = 60
+
+    @field_validator("repositories")
+    @classmethod
+    def patterns(cls, value):
+        try:
+            return check_patterns(value)
+        except VeriFlowError as exc:
+            raise ValueError(str(exc)) from None
+
+    @field_validator("issuer")
+    @classmethod
+    def https_issuer(cls, value):
+        if value is not None and not ISSUER.fullmatch(value):
+            raise ValueError("issuer must be an HTTPS URL")
+        return value
+
+
 class Host(StrictModel):
     web_host: str
     api_base: str | None = None
@@ -54,6 +96,18 @@ class Host(StrictModel):
     classification: Annotated[str, Field(min_length=1, max_length=100)]
     # The host's PAT then also needs write access to pull request comments.
     comments_enabled: bool = False
+    oidc: Oidc | None = None
+
+    @property
+    def oidc_issuer(self):
+        """GitHub Actions OIDC issuer for this host, unless the configuration names one."""
+        if self.oidc is not None and self.oidc.issuer is not None:
+            return self.oidc.issuer.rstrip("/")
+        if self.web_host == GITHUB_COM:
+            return "https://token.actions.githubusercontent.com"
+        if ghe_cloud(self.web_host):
+            return f"https://token.actions.{self.web_host}"
+        return f"https://{self.web_host}/_services/token"
 
     @field_validator("web_host")
     @classmethod

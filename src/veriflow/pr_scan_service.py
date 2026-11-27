@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
@@ -38,11 +38,10 @@ from veriflow.pr_scan import (
     plan_profiles,
     scan_pull_request,
 )
-from veriflow.pr_scan_config import read_token
+from veriflow.pr_scan_config import check_patterns, read_token
 
 TOKEN_PREFIX = "vfpr_"
 TOKEN = re.compile(r"vfpr_[A-Za-z0-9_-]{43}")
-PATTERN = re.compile(r"[a-z0-9.-]+/(?:\*|[a-z0-9][a-z0-9_-]{0,38})/(?:\*|[a-z0-9._*-]{1,100})")
 IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
 QUEUED, RUNNING = "queued", "running"
 FINAL = {"completed", "completed_with_gaps", "no_supported_cwe", "failed", "cancelled"}
@@ -75,12 +74,22 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class Trigger(StrictModel):
+    """Audit only: who or what asked for the scan; never used for authorization."""
+
+    source: Literal["api", "github_action"] = "api"
+    event: Annotated[str, Field(max_length=64, pattern=r"^[a-z_]*$")] = ""
+    actor: Annotated[str, Field(max_length=100, pattern=r"^[A-Za-z0-9\[\]_-]*$")] = ""
+    workflow_run_url: Annotated[str, Field(max_length=500, pattern=r"^(https://\S+)?$")] = ""
+
+
 class ScanRequestBody(StrictModel):
     pr_url: Annotated[str, Field(min_length=1, max_length=2048)]
     cwes: Annotated[list[Annotated[str, Field(max_length=16)]], Field(max_length=64)] | None = None
     cwe_mode: Literal["add", "replace"] = "add"
     triage_scope: Literal["relevant", "all"] = "relevant"
     comment: bool = False
+    trigger: Trigger | None = None
     wait_seconds: Annotated[int, Field(ge=0, le=60)] = 0
 
 
@@ -91,20 +100,6 @@ class PreviewBody(StrictModel):
 
 
 # Tokens
-
-
-def check_patterns(patterns):
-    if not patterns or len(patterns) > 50:
-        raise VeriFlowError("A token needs 1-50 repository patterns")
-    for pattern in patterns:
-        if not isinstance(pattern, str) or not PATTERN.fullmatch(pattern):
-            raise VeriFlowError(
-                "Repository patterns are host/owner/repo in lowercase; owner and repo may be *"
-            )
-        _, owner, repo = pattern.split("/")
-        if owner == "*" and repo != "*":
-            raise VeriFlowError("A pattern with owner * must also use repo *")
-    return sorted(set(patterns))
 
 
 def create_token(store, label, patterns, may_comment=False, rate_limit_per_minute=60):
@@ -214,6 +209,9 @@ class Service:
         self.stopping = threading.Event()
         self.limiter = RateLimiter()
         self.worker = None
+        from veriflow.pr_scan_oidc import KeyCache
+
+        self.oidc_keys = KeyCache()
 
     def _options(self):
         from veriflow.models import ReplayAdapter, live_adapter
@@ -279,6 +277,15 @@ class Service:
         if not authorization or not authorization.startswith("Bearer "):
             raise ApiError(401, "unauthenticated", "A bearer token is required")
         value = authorization.removeprefix("Bearer ").strip()
+        from veriflow.pr_scan_oidc import OidcRejected, looks_like_jwt
+
+        if looks_like_jwt(value) and any(h.oidc is not None for h in self.config.hosts):
+            try:
+                token = self.oidc_principal(value)
+            except OidcRejected as exc:
+                raise ApiError(401, "unauthenticated", str(exc)) from None
+            self.limiter.check(token)
+            return token
         if not TOKEN.fullmatch(value):
             raise ApiError(401, "unauthenticated", "The bearer token is not valid")
         digest = hashlib.sha256(value.encode()).hexdigest()
@@ -289,6 +296,38 @@ class Service:
             token = token_view(record)
         self.limiter.check(token)
         return token
+
+    def oidc_principal(self, value):
+        """The principal of a verified workflow token: its own repository and nothing else.
+
+        It is kept as a token row so runs, rate limits and disabling work as for API tokens.
+        """
+        from veriflow.pr_scan_oidc import OidcRejected, verify
+
+        host, identity, _ = verify(
+            value, self.config.hosts, self.client_factory, self.config.limits, self.oidc_keys
+        )
+        name = f"oidc:{identity}"
+        with self.store.transaction() as session:
+            record = session.get(ApiToken, str(uuid5(NAMESPACE_URL, name)))
+            if record is None:
+                record = ApiToken(
+                    id=str(uuid5(NAMESPACE_URL, name)),
+                    token_sha256=hashlib.sha256(name.encode()).hexdigest(),
+                    label=f"oidc {identity}"[:100],
+                    disabled=False,
+                    created_at=now(),
+                    repo_patterns=[identity],
+                    may_comment=host.oidc.may_comment,
+                    rate_limit_per_minute=host.oidc.rate_limit_per_minute,
+                )
+                session.add(record)
+            elif record.disabled:
+                raise OidcRejected("This repository's OIDC access is disabled")
+            record.repo_patterns = [identity]
+            record.may_comment = host.oidc.may_comment
+            record.rate_limit_per_minute = host.oidc.rate_limit_per_minute
+            return {**token_view(record), "kind": "oidc"}
 
     # Submission
 
@@ -331,6 +370,8 @@ class Service:
             "comment": body.comment,
         }
         body_sha = hashlib.sha256(canonical(request)).hexdigest()
+        if body.trigger is not None:
+            request["trigger"] = body.trigger.model_dump()
         dedup = hashlib.sha256(
             canonical(
                 [
@@ -360,12 +401,11 @@ class Service:
                         "Idempotency-Key was already used for a different request",
                     )
             if row is None:
+                # Only a queued run absorbs a duplicate: it reads the newest head when it starts.
+                # A running run may be scanning an older head, so a new push gets a new run.
                 row = session.scalar(
                     select(PrScanRequest)
-                    .where(
-                        PrScanRequest.dedup_key == dedup,
-                        PrScanRequest.state.in_([QUEUED, RUNNING]),
-                    )
+                    .where(PrScanRequest.dedup_key == dedup, PrScanRequest.state == QUEUED)
                     .order_by(PrScanRequest.created_at)
                     .limit(1)
                 )

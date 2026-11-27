@@ -361,9 +361,11 @@ A pull request from a fork gets no secrets on `pull_request`. The guide shows a
 or runs pull request code. **Warning: do not add `actions/checkout` of the pull request head to
 a `pull_request_target` job.** The guide puts this warning before the example.
 
-When a new push arrives, the API marks a queued run of the same pull request, the same inputs
-and an older head SHA as `superseded`. The older run makes no model call. A running run
-finishes. This keeps the cost of fast pushes low.
+When a new push arrives while a run of the same pull request and inputs is still queued, the
+API returns that queued run (`deduplicated: true`); it reads the newest head when it starts, so
+the older push costs nothing. A run that is already running may be scanning an older head, so a
+new push gets a new run; the older one finishes, and the newer run's comment replaces its
+comment. As built in P05, no separate `superseded` state is needed.
 
 ### 9.2 The Action
 
@@ -591,8 +593,9 @@ A legacy replay without `confidence` gives `not_reported`.
 
 **Work.** `integrations/github-action/action.yml` and `veriflow_action.py`. The three triggers,
 the `/veriflow scan` command parser, the author check, polling, the step summary, the outputs
-and `fail-on`. OIDC authentication on the server for each configured host. The `superseded`
-state for queued runs. The developer guide `docs/guides/pr-scan-github-action.md`: setup with an
+and `fail-on`. OIDC authentication on the server for each configured host. A new push merges
+into a queued run of the same PR and inputs (no `superseded` state; see section 9.1). The
+developer guide `docs/guides/pr-scan-github-action.md`: setup with an
 API token and with OIDC, fork pull requests and the `pull_request_target` warning, GitHub
 Enterprise Server, self-hosted and GitHub-hosted runners, the PAT permissions, how to read the
 comment, and what the comment does not claim.
@@ -600,8 +603,8 @@ comment, and what the comment does not claim.
 **Acceptance.** Unit tests for the Action script with a fake API: each trigger builds the right
 PR URL, an unknown command and a non-member author do nothing, a timeout and each `fail-on`
 value give the documented exit code. OIDC tests with a local key: wrong audience, wrong issuer,
-expired token, a `repository` claim for another repository. A queued older run becomes
-`superseded` with no model call. One opt-in live run in a test repository on github.com, and on
+expired token, a `repository` claim for another repository. A push while a run is queued merges
+into it; a push while a run is running gets a new run. One opt-in live run in a test repository on github.com, and on
 an Enterprise Server host when one is available.
 
 ### P06 — Diff-scoped LLM discovery

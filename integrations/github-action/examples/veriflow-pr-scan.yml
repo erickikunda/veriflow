@@ -1,0 +1,46 @@
+# VeriFlow PR scan: on each pull request push, from the Actions tab, or with a
+# "/veriflow scan [CWE-89 ...] [--replace]" comment. The VeriFlow server posts one PR comment.
+name: VeriFlow PR scan
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+      cwes:
+        description: Extra CWEs, separated by spaces
+        required: false
+        default: ""
+      cwe_mode:
+        description: add or replace
+        required: false
+        default: add
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  id-token: write # GitHub OIDC; the server checks that the token names this repository
+
+concurrency:
+  group: veriflow-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    # Comments on issues, and comments that are not the command, start no runner.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/veriflow scan'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # No actions/checkout: the scan reads the pull request on the VeriFlow server.
+      - uses: YOUR-ORG/traceproof/integrations/github-action@v1
+        with:
+          api-url: ${{ vars.VERIFLOW_API_URL }}
+          cwes: "CWE-79"
+          fail-on: never

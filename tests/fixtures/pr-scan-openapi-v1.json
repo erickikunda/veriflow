@@ -103,6 +103,16 @@
             "title": "Triage Scope",
             "type": "string"
           },
+          "trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Trigger"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "wait_seconds": {
             "default": 0,
             "maximum": 60.0,
@@ -115,6 +125,44 @@
           "pr_url"
         ],
         "title": "ScanRequestBody",
+        "type": "object"
+      },
+      "Trigger": {
+        "additionalProperties": false,
+        "description": "Audit only: who or what asked for the scan; never used for authorization.",
+        "properties": {
+          "actor": {
+            "default": "",
+            "maxLength": 100,
+            "pattern": "^[A-Za-z0-9\\[\\]_-]*$",
+            "title": "Actor",
+            "type": "string"
+          },
+          "event": {
+            "default": "",
+            "maxLength": 64,
+            "pattern": "^[a-z_]*$",
+            "title": "Event",
+            "type": "string"
+          },
+          "source": {
+            "default": "api",
+            "enum": [
+              "api",
+              "github_action"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "workflow_run_url": {
+            "default": "",
+            "maxLength": 500,
+            "pattern": "^(https://\\S+)?$",
+            "title": "Workflow Run Url",
+            "type": "string"
+          }
+        },
+        "title": "Trigger",
         "type": "object"
       },
       "ValidationError": {

@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P05 — GitHub Action, OIDC and developer guide
+
+[PR scan P05](pr-scan-p05.md) adds a composite GitHub Action (standard-library Python 3.9+).
+It starts a scan on pull request events, from `workflow_dispatch`, or with a
+`/veriflow scan [CWE…] [--replace]` comment from an owner, member or collaborator. It waits,
+writes a job summary and outputs, and exits by `fail-on` (`never` by default). The server
+accepts GitHub Actions OIDC tokens: RS256 against the host issuer's keys, audience, time and
+`repository` checks. Each workflow may scan only its own repository. A new push merges into a
+queued run, but not into a running one. Two example workflows, a developer guide and 57 tests,
+one with the script under Python 3.9 against a live local API. Nothing has run on GitHub yet.
+
 ## PR scan P04 — PR comments and model confidence
 
 [PR scan P04](pr-scan-p04.md) makes triage ask for a model-reported confidence (`low`, `medium`,
