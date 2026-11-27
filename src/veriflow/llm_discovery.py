@@ -142,6 +142,39 @@ class DiscoveryPacket(StrictModel):
         return self
 
 
+PR_SELECTION_POLICY = "pr-diff-hunks-v1"
+PR_PROMPT_VERSION = "llm-discovery-pr-1"
+PR_INSTRUCTIONS = (
+    DISCOVERY_INSTRUCTIONS
+    + " The excerpts are changed regions of one pull request with surrounding context. "
+    "Propose only candidates whose CWE is listed in packet.target_cwes; never return CWE-Other."
+)
+MAX_EXCERPT_CHARS = 8192
+MAX_EXCERPT_LINES = 80
+
+
+class DiffDiscoveryPacket(DiscoveryPacket):
+    """A packet of changed hunks for named CWEs; the base packet stays unchanged."""
+
+    selection_policy: Literal["pr-diff-hunks-v1"]
+    target_cwes: list[Annotated[str, Field(pattern=r"^CWE-[1-9][0-9]{0,4}$")]] = Field(
+        min_length=1, max_length=64
+    )
+    deferred_hunks: int = Field(ge=0)
+
+
+def prompt_version(packet):
+    return PR_PROMPT_VERSION if isinstance(packet, DiffDiscoveryPacket) else PROMPT_VERSION
+
+
+def on_target(packet, response):
+    """Drop proposals whose CWE is outside a diff packet's targets; returns (response, dropped)."""
+    if not isinstance(packet, DiffDiscoveryPacket):
+        return response, 0
+    kept = [p for p in response.proposals if p.cwe in packet.target_cwes]
+    return response.model_copy(update={"proposals": kept}), len(response.proposals) - len(kept)
+
+
 class ProposalLocation(StrictModel):
     evidence_id: Annotated[str, Field(pattern=r"^E[1-9][0-9]{0,2}$")]
     path: str = Field(min_length=1, max_length=512)
@@ -308,6 +341,9 @@ def _wire_schema():
 def discovery_body(packet, config):
     schema = _wire_schema()
     payload = canonical({"packet": packet.model_dump(mode="json")}).decode()
+    instructions = (
+        PR_INSTRUCTIONS if isinstance(packet, DiffDiscoveryPacket) else DISCOVERY_INSTRUCTIONS
+    )
     if config.provider == "ollama":
         body = {
             "model": config.model,
@@ -315,7 +351,7 @@ def discovery_body(packet, config):
             "think": False,
             "format": ollama_schema(schema),
             "messages": [
-                {"role": "system", "content": DISCOVERY_INSTRUCTIONS},
+                {"role": "system", "content": instructions},
                 {"role": "user", "content": payload},
             ],
             "options": {
@@ -331,7 +367,7 @@ def discovery_body(packet, config):
         return {
             "model": config.model,
             "max_tokens": config.max_output_tokens,
-            "system": DISCOVERY_INSTRUCTIONS,
+            "system": instructions,
             "messages": [{"role": "user", "content": payload}],
             "output_config": {
                 "format": {"type": "json_schema", "schema": anthropic_schema(schema)}
@@ -340,7 +376,7 @@ def discovery_body(packet, config):
     return {
         "model": config.model,
         "store": False,
-        "instructions": DISCOVERY_INSTRUCTIONS,
+        "instructions": instructions,
         "input": payload,
         "tools": [],
         "truncation": "disabled",
@@ -741,7 +777,7 @@ def _record_replay(store, attempt_id, packet, response, response_raw, request_ke
         raise VeriFlowError("Discovery key must contain 1-200 characters")
     request = {
         "schema_version": SCHEMA_VERSION,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version(packet),
         "packet": packet.model_dump(mode="json"),
         "adapter": "replay",
     }
@@ -762,6 +798,7 @@ def _record_replay(store, attempt_id, packet, response, response_raw, request_ke
                     raise VeriFlowError("Discovery key was already used for a different request")
                 return existing.result
         _validate_packet(store, attempt, packet)
+        response, dropped = on_target(packet, response)
         proposals = _validate_proposals(packet, response)
         created = _persist_candidates(store, attempt, proposals)
         result = {
@@ -774,7 +811,8 @@ def _record_replay(store, attempt_id, packet, response, response_raw, request_ke
             "state": "completed",
             "simulated": True,
             "provider": "replay",
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": prompt_version(packet),
+            "off_target_proposals": dropped,
             "packet_sha256": hashlib.sha256(canonical(packet.model_dump(mode="json"))).hexdigest(),
             "response_sha256": hashlib.sha256(response_raw).hexdigest(),
             "proposal_count": len(proposals),
@@ -827,7 +865,7 @@ def _record_live(
     policy_identity = effective.model_dump()
     request = {
         "schema_version": SCHEMA_VERSION,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version(packet),
         "packet": packet.model_dump(mode="json"),
         "body": body,
         "config": policy_identity,
@@ -864,7 +902,7 @@ def _record_live(
             "simulated": False,
             "provider": config.provider,
             "model": config.model,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": prompt_version(packet),
             "packet_sha256": hashlib.sha256(canonical(packet.model_dump(mode="json"))).hexdigest(),
             "request_sha256": digest,
             "config_sha256": hashlib.sha256(canonical(policy_identity)).hexdigest(),
@@ -953,7 +991,9 @@ def _record_live(
             state = "reservation_exceeded"
         elif reply.status == "completed" and reply.response is not None:
             try:
-                proposals = _validate_proposals(packet, reply.response)
+                response, dropped = on_target(packet, reply.response)
+                result["off_target_proposals"] = dropped
+                proposals = _validate_proposals(packet, response)
             except VeriFlowError:
                 state = "invalid_output"
             else:
@@ -1024,6 +1064,209 @@ def run_hybrid_discovery(store, attempt_id, options):
             "examined_files": packet.examined_files,
             "deferred_files": packet.deferred_files,
         },
+        "provider_invocations": int(invoked),
+        "live_model_calls": int(invoked and options.config.provider != "replay"),
+    }
+
+
+def _regions(change, line_count, context):
+    """Head line regions of one changed file: its hunks with context, or the whole file."""
+    ranges = change.get("ranges")
+    if change.get("patch_state") != "parsed" or ranges is None:
+        return [(1, line_count)]
+    spans = [tuple(item) for item in ranges["hunks"]] or [
+        (start, end) for start, end in ranges["added"] + ranges["deleted_before"]
+    ]
+    regions = []
+    for start, end in sorted(spans):
+        start, end = max(1, start - context), min(line_count, end + context)
+        if start > end:
+            continue
+        if regions and start <= regions[-1][1] + 1:
+            regions[-1] = (regions[-1][0], max(regions[-1][1], end))
+        else:
+            regions.append((start, end))
+    return regions
+
+
+def _chunks(lines, start, end):
+    """Split one region into excerpts of at most 80 lines and 8192 characters."""
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end, size = chunk_start - 1, 0
+        while (
+            chunk_end < end
+            and chunk_end - chunk_start + 1 < MAX_EXCERPT_LINES
+            and size + len(lines[chunk_end]) <= MAX_EXCERPT_CHARS
+        ):
+            size += len(lines[chunk_end])
+            chunk_end += 1
+        if chunk_end < chunk_start:
+            # One line longer than the excerpt limit cannot be sent; skip it.
+            chunk_start += 1
+            continue
+        yield chunk_start, chunk_end
+        chunk_start = chunk_end + 1
+
+
+def build_diff_packet(store, attempt_id, changes, target_cwes, markers, max_excerpts=8, context=8):
+    """One packet of changed hunks ordered by target-CWE markers, or (None, selection) when no
+    hunk has a marker. markers maps a CWE to strings; a target without markers always counts.
+    """
+    with store.transaction() as session:
+        attempt = session.get(ScanAttempt, attempt_id)
+        if attempt is None:
+            raise VeriFlowError("Scan attempt not found")
+    run, manifest, tree = verified_source(store, attempt.run_id)
+    language = attempt.report.get("language")
+    suffixes = DISCOVERY_SUFFIXES.get(language)
+    if suffixes is None:
+        raise VeriFlowError("LLM discovery does not support the scan language")
+    records = {record.path: record for record in manifest.files}
+    targets = sorted(set(target_cwes), key=lambda cwe: int(cwe[4:]))
+    always = any(not markers.get(cwe) for cwe in targets)
+    needles = sorted({m.lower() for cwe in targets for m in markers.get(cwe, ())})
+    eligible, candidates = set(), []
+    for change in changes:
+        record = records.get(change["path"])
+        if (
+            change["status"] == "removed"
+            or record is None
+            or not record.path.lower().endswith(suffixes)
+            or record.size_bytes > MAX_DISCOVERY_FILE_BYTES
+        ):
+            continue
+        payload = (tree / record.path).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != record.sha256:
+            raise VeriFlowError("Discovery source integrity check failed")
+        try:
+            lines = payload.decode("utf-8").splitlines(keepends=True)
+        except UnicodeDecodeError:
+            continue
+        if not lines:
+            continue
+        eligible.add(record.path)
+        for start, end in _regions(change, len(lines), context):
+            for first, last in _chunks(lines, start, end):
+                text = "".join(lines[first - 1 : last])
+                lower = text.lower()
+                hits = [needle for needle in needles if needle in lower]
+                if hits or always:
+                    candidates.append((-len(hits), record.path, first, last, record, text, hits))
+    selection = {
+        "policy": PR_SELECTION_POLICY,
+        "target_cwes": targets,
+        "eligible_files": len(eligible),
+        "marked_hunks": len(candidates),
+    }
+    if not candidates:
+        return None, {**selection, "examined_files": 0, "deferred_hunks": 0}
+    candidates.sort(key=lambda item: item[:4])
+    chosen, size = [], 0
+    for item in candidates:
+        if len(chosen) == max_excerpts:
+            break
+        # Keep the packet under its byte bound with room for the envelope.
+        if size + len(item[5].encode()) > MAX_PACKET_BYTES - 8 * 1024:
+            continue
+        chosen.append(item)
+        size += len(item[5].encode())
+    chosen.sort(key=lambda item: (item[1], item[2]))
+    excerpts, reasons = [], []
+    for position, (_, path, first, last, record, text, hits) in enumerate(chosen, 1):
+        excerpts.append(
+            SourceExcerpt(
+                evidence_id=f"E{position}",
+                path=path,
+                sha256=record.sha256,
+                line=first,
+                end_line=last,
+                text=text,
+            )
+        )
+        reason = f"{path}:{first}-{last}: " + (
+            f"{len(hits)} target marker(s)" if hits else "target CWE without markers"
+        )
+        if len(reasons) < 12:
+            reasons.append(reason[:200])
+    examined = len({item.path for item in excerpts})
+    packet = DiffDiscoveryPacket(
+        schema_version="1",
+        run_id=run.id,
+        attempt_id=attempt.id,
+        snapshot_id=manifest.snapshot_id,
+        language=language,
+        classification=manifest.classification,
+        selection_policy=PR_SELECTION_POLICY,
+        eligible_files=len(eligible),
+        examined_files=examined,
+        deferred_files=len(eligible) - examined,
+        selection_reasons=reasons,
+        excerpts=excerpts,
+        target_cwes=targets,
+        deferred_hunks=len(candidates) - len(chosen),
+    )
+    return packet, {
+        **selection,
+        "examined_files": examined,
+        "deferred_hunks": len(candidates) - len(chosen),
+    }
+
+
+def run_diff_discovery(store, attempt_id, options, changes, target_cwes, markers, skip=True):
+    """One diff packet for the target CWEs; with skip, no model call when no hunk is marked."""
+    if not isinstance(options, DiscoveryOptions):
+        raise VeriFlowError("Expected validated LLM discovery options")
+    packet, selection = build_diff_packet(
+        store, attempt_id, changes, target_cwes, markers, options.max_excerpts
+    )
+    if packet is None and skip:
+        return {
+            "state": "skipped_no_marker",
+            "selection": selection,
+            "provider_invocations": 0,
+            "live_model_calls": 0,
+            "candidate_rows_created": 0,
+        }
+    if packet is None:
+        packet, selection = build_diff_packet(
+            store,
+            attempt_id,
+            changes,
+            target_cwes,
+            dict.fromkeys(target_cwes, ()),
+            options.max_excerpts,
+        )
+        if packet is None:
+            return {
+                "state": "no_eligible_source",
+                "selection": selection,
+                "provider_invocations": 0,
+                "live_model_calls": 0,
+                "candidate_rows_created": 0,
+            }
+    if options.config.provider == "replay":
+        response, response_raw = _read_model(
+            options.replay, DiscoveryResponse, MAX_RESPONSE_BYTES, "discovery replay response"
+        )
+        result = _record_replay(
+            store, attempt_id, packet, response, response_raw, options.request_key
+        )
+    else:
+        result = _record_live(
+            store,
+            attempt_id,
+            packet,
+            options.config,
+            options.request_key,
+            options.unmetered,
+            options.max_output_tokens,
+            options.timeout_seconds,
+        )
+    invoked = result["state"] not in {"budget_exhausted", "request_limit_exhausted"}
+    return {
+        **result,
+        "selection": selection,
         "provider_invocations": int(invoked),
         "live_model_calls": int(invoked and options.config.provider != "replay"),
     }

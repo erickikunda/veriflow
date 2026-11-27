@@ -182,6 +182,8 @@ class Service(StrictModel):
     joern_heap_mb: Annotated[int, Field(ge=1024, le=262144)] = 2048
     max_queue_depth: Annotated[int, Field(ge=1, le=10000)] = 100
     max_wait_seconds: Annotated[int, Field(ge=0, le=60)] = 60
+    # Skip the discovery call when no changed hunk has a marker of a target CWE.
+    discovery_skip_without_marker: bool = True
     check_connectivity: bool = True
 
 

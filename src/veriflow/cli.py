@@ -1939,6 +1939,9 @@ def pr_scan_command(
         Path | None, typer.Option(help="Discovery model config; default --advisory-config")
     ] = None,
     llm_discovery_replay: Path | None = None,
+    llm_discovery_always: Annotated[
+        bool, typer.Option(help="Call the model even when no changed hunk has a CWE marker")
+    ] = False,
     unmetered: Annotated[
         bool, typer.Option(help="Bypass every budget check; charges are still recorded")
     ] = True,
@@ -2016,6 +2019,7 @@ def pr_scan_command(
                 cwes=cwe,
                 cwe_mode=cwe_mode,
                 triage_scope=triage_scope,
+                skip_without_marker=not llm_discovery_always,
             )
         )
         return outcome

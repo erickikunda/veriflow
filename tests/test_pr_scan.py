@@ -9,7 +9,7 @@ from test_github_pr import HEAD, FakeGitHub, Response, pull_doc, tarball
 from test_triage import FakeAdapter, policy
 from typer.testing import CliRunner
 
-from veriflow import csv_pipeline, joern, pr_scan
+from veriflow import joern, pr_scan
 from veriflow.cli import app
 from veriflow.csv_pipeline import PipelineOptions
 from veriflow.domain import VeriFlowError
@@ -199,7 +199,10 @@ def test_cwe_without_a_java_profile_plans_no_java_scan(store, tmp_path, joern_ho
 def test_llm_duplicate_on_a_joern_sink_and_cwe_outside_set(
     store, tmp_path, joern_home, monkeypatch
 ):
-    def fake(store, attempt_id, discovery):
+    seen = {}
+
+    def fake(store, attempt_id, discovery, changes, cwes, markers, skip):
+        seen.update(cwes=cwes, paths=[c["path"] for c in changes], skip=skip)
         with store.transaction() as session:
             snapshot = session.get(ScanAttempt, attempt_id).report["snapshot_id"]
             for cwe, path, line in [
@@ -234,7 +237,7 @@ def test_llm_duplicate_on_a_joern_sink_and_cwe_outside_set(
                 )
         return {"state": "completed", "candidate_rows_created": 2, "live_model_calls": 1}
 
-    monkeypatch.setattr(csv_pipeline, "run_hybrid_discovery", fake)
+    monkeypatch.setattr(pr_scan, "run_diff_discovery", fake)
     adapter = FakeAdapter()
     discovery = DiscoveryOptions(policy(), None, "pr-scan")
     result, _ = scan(
@@ -255,6 +258,7 @@ def test_llm_duplicate_on_a_joern_sink_and_cwe_outside_set(
     assert adapter.calls == 1
     assert result["llm"]["discovery_calls"] == 1
     assert result["llm"]["discovery"][0]["language"] == "java"
+    assert seen == {"cwes": ["CWE-89"], "paths": ["LookupController.java"], "skip": True}
 
 
 def test_stopped_budget_stays_visible(store, tmp_path, joern_home):

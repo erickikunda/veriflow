@@ -23,6 +23,7 @@ class Entry:
     id: str
     name: str
     llm_discovery: bool
+    markers: tuple[str, ...] = ()
 
 
 def normalize(value, field="cwes", position=None):
@@ -60,7 +61,21 @@ def packaged():
             raise ValueError
         entries = {}
         for item in document["cwes"]:
-            if set(item) != {"id", "name", "llm_discovery"}:
+            if (
+                not {"id", "name", "llm_discovery"}
+                <= set(item)
+                <= {
+                    "id",
+                    "name",
+                    "llm_discovery",
+                    "markers",
+                }
+            ):
+                raise ValueError
+            markers = item.get("markers", [])
+            if not isinstance(markers, list) or len(markers) > 32:
+                raise ValueError
+            if any(not isinstance(m, str) or not 2 <= len(m) <= 40 for m in markers):
                 raise ValueError
             if not isinstance(item["id"], str) or not CANONICAL.fullmatch(item["id"]):
                 raise ValueError
@@ -68,10 +83,18 @@ def packaged():
                 raise ValueError
             if type(item["llm_discovery"]) is not bool or item["id"] in entries:
                 raise ValueError
-            entries[item["id"]] = Entry(item["id"], item["name"], item["llm_discovery"])
+            entries[item["id"]] = Entry(
+                item["id"], item["name"], item["llm_discovery"], tuple(m.lower() for m in markers)
+            )
     except (ValueError, KeyError, TypeError):
         raise VeriFlowError("Malformed packaged PR-scan CWE catalog") from None
     return entries
+
+
+def markers(cwes):
+    """CWE -> lowercase markers for the diff prefilter; a CWE with none always counts."""
+    entries = packaged()
+    return {cwe: entries[cwe].markers if cwe in entries else () for cwe in cwes}
 
 
 def resolve(defaults, requested=None, mode="add"):

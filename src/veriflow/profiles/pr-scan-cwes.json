@@ -1,15 +1,24 @@
 {
   "schema_version": "1",
-  "scope": "A listed CWE has a scan route; a route is not coverage of the weakness.",
+  "scope": "A listed CWE has a scan route; a route is not coverage of the weakness. Markers only decide whether a changed hunk is worth one model call; a hunk without a marker is not evidence of safety.",
   "cwes": [
-    {"id": "CWE-22", "name": "Path traversal", "llm_discovery": true},
-    {"id": "CWE-78", "name": "OS command injection", "llm_discovery": true},
-    {"id": "CWE-79", "name": "Cross-site scripting", "llm_discovery": true},
-    {"id": "CWE-89", "name": "SQL injection", "llm_discovery": true},
-    {"id": "CWE-94", "name": "Code injection", "llm_discovery": true},
-    {"id": "CWE-502", "name": "Deserialization of untrusted data", "llm_discovery": true},
-    {"id": "CWE-601", "name": "Open redirect", "llm_discovery": true},
-    {"id": "CWE-611", "name": "XML external entity reference", "llm_discovery": true},
-    {"id": "CWE-918", "name": "Server-side request forgery", "llm_discovery": true}
+    {"id": "CWE-22", "name": "Path traversal", "llm_discovery": true,
+     "markers": ["open(", "file", "path", "dir", "readall", "sendfile", "send_file", "stream"]},
+    {"id": "CWE-78", "name": "OS command injection", "llm_discovery": true,
+     "markers": ["exec", "system(", "popen", "spawn", "subprocess", "shell", "command", "process", "runtime.getruntime"]},
+    {"id": "CWE-79", "name": "Cross-site scripting", "llm_discovery": true,
+     "markers": ["html", "render", "res.send", "write(", "template", "response", "innerhtml", "markup"]},
+    {"id": "CWE-89", "name": "SQL injection", "llm_discovery": true,
+     "markers": ["select ", "insert ", "update ", "delete ", "query", "execute", "sql", "where ", "cursor"]},
+    {"id": "CWE-94", "name": "Code injection", "llm_discovery": true,
+     "markers": ["eval(", "exec(", "function(", "compile(", "settimeout(", "vm.", "scriptengine", "invoke("]},
+    {"id": "CWE-502", "name": "Deserialization of untrusted data", "llm_discovery": true,
+     "markers": ["deserializ", "pickle", "readobject", "unserialize", "yaml", "marshal", "binaryformatter", "objectinputstream", "serializ"]},
+    {"id": "CWE-601", "name": "Open redirect", "llm_discovery": true,
+     "markers": ["redirect", "location", "header(", "returnurl", "next="]},
+    {"id": "CWE-611", "name": "XML external entity reference", "llm_discovery": true,
+     "markers": ["xml", "documentbuilder", "saxparser", "xmlreader", "etree", "dtd", "entity", "unmarshal"]},
+    {"id": "CWE-918", "name": "Server-side request forgery", "llm_discovery": true,
+     "markers": ["http", "url", "request", "fetch(", "urlopen", "webclient", "socket", "axios", "client"]}
   ]
 }

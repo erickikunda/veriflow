@@ -15,7 +15,8 @@ from veriflow.csv_pipeline import (
     PipelineLog,
     ProviderBreaker,
     TriageStage,
-    discover,
+    attempt_state,
+    discovery_key,
     export,
     preflight,
     safe_error,
@@ -32,7 +33,7 @@ from veriflow.github_pr import (
 from veriflow.indexing import verified_source
 from veriflow.intake import process, submit
 from veriflow.joern_selection import EXTENSIONS
-from veriflow.llm_discovery import DISCOVERY_SUFFIXES
+from veriflow.llm_discovery import DISCOVERY_SUFFIXES, run_diff_discovery
 from veriflow.persistence import (
     Candidate,
     EvidenceBundle,
@@ -87,17 +88,138 @@ def plan_profiles(support, store=None):
     ]
 
 
+DISCOVERY_ONLY = "llm_discovery_only"
+LLM_ROUTES = {"deterministic_and_llm", "llm_only"}
+
+
+def discovery_targets(support):
+    """Language -> supported CWEs that LLM discovery accepts for it."""
+    targets = {}
+    for row in support["support"]:
+        if (
+            row["cwe"] in support["supported_cwes"]
+            and row["status"] in LLM_ROUTES
+            and row["language"] in DISCOVERY_SUFFIXES
+        ):
+            targets.setdefault(row["language"], []).append(row["cwe"])
+    return targets
+
+
+def discovery_only_attempt(store, run_id, language):
+    """A scan attempt with no deterministic scan, so LLM candidates of a language that has no
+    planned profile have an attempt to belong to. It claims no coverage."""
+    from uuid import uuid4
+
+    from veriflow.persistence import Run
+
+    with exclusive_worker(store.root), store.transaction() as session:
+        run = session.get(Run, run_id)
+        attempt_id = str(uuid4())
+        session.add(
+            ScanAttempt(
+                id=attempt_id,
+                run_id=run_id,
+                created_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                report={
+                    "schema_version": "1",
+                    "repo_id": run.repo_id,
+                    "run_id": run_id,
+                    "attempt_id": attempt_id,
+                    "snapshot_id": run.snapshot_id,
+                    "language": language,
+                    "status": "completed",
+                    "scanner": {"engine_id": DISCOVERY_ONLY},
+                    "discovery_profile": "llm-only",
+                    "cwe_scope": [],
+                    "candidate_count": 0,
+                    "execution_complete": False,
+                    "coverage_verified": False,
+                    "security_verdict": "not_adjudicated",
+                    "limitations": [
+                        "No deterministic scan ran for this language",
+                        "Candidates come from LLM discovery over changed hunks only",
+                    ],
+                },
+            )
+        )
+    return attempt_id
+
+
+def discover_diff(store, run_id, pull, targets, entries, options, log, passes, breaker, skip=True):
+    """One diff-hunk discovery pass per language, attached to its first usable attempt."""
+    from veriflow.csv_pipeline import discovery_digest
+    from veriflow.pipeline import discovery_anchor
+    from veriflow.pr_scan_cwes import markers
+
+    digest = discovery_digest(options)
+    for language, cwes in sorted(targets.items()):
+        anchor = discovery_anchor(entries, language)
+        if anchor is None:
+            anchor = {
+                "language": language,
+                "discovery_profile": "llm-only",
+                "review_policy": None,
+                "attempt_id": discovery_only_attempt(store, run_id, language),
+                "status": "scanned",
+                "action": "discovery_only",
+                "analysis_status": "completed",
+                "candidate_count": 0,
+            }
+            entries.append(anchor)
+        if breaker.tripped:
+            passes.append({"language": language, "state": breaker.reason})
+            continue
+        changes = [
+            item
+            for item in pull["files"]
+            if PurePosixPath(item["path"]).suffix.lower() in DISCOVERY_SUFFIXES[language]
+        ]
+        identity = hashlib.sha256(json.dumps([digest, sorted(cwes)]).encode()).hexdigest()[:16]
+        with log.step(f"llm-discovery {language}", attempt_id=anchor["attempt_id"]) as record:
+            key = discovery_key(store, f"pr-discovery:{anchor['attempt_id']}:{identity}")
+            try:
+                result = run_diff_discovery(
+                    store,
+                    anchor["attempt_id"],
+                    replace_key(options.discovery, key),
+                    changes,
+                    cwes,
+                    markers(cwes),
+                    skip,
+                )
+            except Exception as exc:
+                record.update(status="failed", error=safe_error(exc))
+                passes.append({"language": language, "state": "failed", "reason": safe_error(exc)})
+                continue
+            if result.get("provider_invocations"):
+                breaker.record(result["state"])
+            _, anchor["candidate_count"] = attempt_state(store, anchor["attempt_id"])
+            record.update(state=result["state"], selection=result.get("selection"))
+            if result["state"] not in {"completed", "skipped_no_marker"}:
+                record["status"] = "failed"
+        passes.append(
+            {
+                "language": language,
+                "attempt_id": anchor["attempt_id"],
+                "target_cwes": cwes,
+                "state": result["state"],
+                "candidate_rows_created": result.get("candidate_rows_created", 0),
+                "off_target_proposals": result.get("off_target_proposals", 0),
+                "live_model_calls": result.get("live_model_calls", 0),
+                "selection": result.get("selection"),
+            }
+        )
+
+
+def replace_key(discovery, key):
+    from dataclasses import replace
+
+    return replace(discovery, request_key=key)
+
+
 def discovery_languages(support):
     """Languages with at least one supported CWE that LLM discovery accepts."""
-    return sorted(
-        {
-            row["language"]
-            for row in support["support"]
-            if row["cwe"] in support["supported_cwes"]
-            and row["status"] in {"deterministic_and_llm", "llm_only"}
-            and row["language"] in DISCOVERY_SUFFIXES
-        }
-    )
+    return sorted(discovery_targets(support))
 
 
 class ChangeIndex:
@@ -197,7 +319,10 @@ def collect_candidates(store, entries, change, manifest, tree, effective):
         attempt = attempts.get(entry.get("attempt_id"))
         if attempt is None:
             continue
-        flows = flow_locations(store, attempt, manifest.snapshot_id)
+        engine = (attempt.report.get("scanner") or {}).get("engine_id")
+        flows = (
+            {} if engine == DISCOVERY_ONLY else flow_locations(store, attempt, manifest.snapshot_id)
+        )
         scope = attempt.report.get("cwe_scope") or []
         for candidate in stored[attempt.id]:
             evidence = candidate.evidence
@@ -483,6 +608,7 @@ def scan_pull_request(
     run_id=None,
     resume=False,
     hooks=None,
+    skip_without_marker=True,
 ):
     """Acquire, import, scan, discover and triage one pull request; write result.json.
 
@@ -607,7 +733,18 @@ def scan_pull_request(
         scan_profiles(store, veriflow_run_id, plan, options, log, entries)
         hooks.check_cancel()
         if discovery_wanted:
-            discover(store, discovery_wanted, entries, options, log, passes, breaker)
+            discover_diff(
+                store,
+                veriflow_run_id,
+                pull,
+                discovery_targets(support),
+                entries,
+                options,
+                log,
+                passes,
+                breaker,
+                skip_without_marker,
+            )
         hooks.check_cancel()
         _, manifest, tree = verified_source(store, veriflow_run_id)
         with log.step("label", run_id=veriflow_run_id) as record:

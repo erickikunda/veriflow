@@ -42,7 +42,11 @@ a token. A field called `token` is refused.
 - The host `classification` must be in `allowed_classifications` of each model config, and
   live model configs need `allow_source_transmission: true`.
 - Every API scan is metered: `budget_micro_usd` and `max_requests` apply to each scan.
-- Omit `discovery_config` to turn LLM discovery off.
+- Omit `discovery_config` to turn LLM discovery off. Discovery sends only the changed hunks
+  (with 8 lines of context) for the CWEs that LLM discovery accepts, and makes **no call** when
+  no hunk contains a marker of a target CWE. That skip is a coverage gap in the result
+  (`llm_discovery_not_completed`, `skipped_no_marker`), not a negative finding. Set
+  `"discovery_skip_without_marker": false` in `service` to always call the model.
 
 ## 3. Create API tokens
 

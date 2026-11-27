@@ -824,6 +824,7 @@ class Service:
                 run_id=run_id,
                 resume=output.exists(),
                 hooks=Hooks(),
+                skip_without_marker=self.settings.discovery_skip_without_marker,
             )
             state = result["state"]
             error = (result.get("failure") or {}).get("error")

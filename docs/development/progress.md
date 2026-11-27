@@ -1,5 +1,15 @@
 # Implementation progress through Slice 165
 
+## PR scan P06 — Diff-scoped LLM discovery
+
+[PR scan P06](pr-scan-p06.md) makes PR-scan LLM discovery send only changed hunks (8 lines of
+context, at most 8 excerpts of 80 lines) for the language's target CWEs. The packet has its own
+policy (`pr-diff-hunks-v1`) and prompt version, so CSV discovery is unchanged. When no hunk
+holds a marker of a target CWE, no call is made, and the skip is recorded as a coverage gap.
+Off-target and `CWE-Other` proposals are dropped and counted. A language with no planned Joern
+profile gets a discovery-only scan attempt, so `llm_only` CWEs (for example CWE-79 in Java)
+now run. 9 tests; no live model call yet.
+
 ## PR scan P05 — GitHub Action, OIDC and developer guide
 
 [PR scan P05](pr-scan-p05.md) adds a composite GitHub Action (standard-library Python 3.9+).

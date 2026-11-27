@@ -618,6 +618,12 @@ prompt versions. Dedup proposals against Joern candidates by location key.
 list is rejected; a proposal at a location that Joern also reported merges; packet bounds hold
 for a large diff, and the deferred hunks are counted.
 
+As built: a language with no planned profile gets a discovery-only scan attempt (engine
+`llm_discovery_only`, profile `llm-only`, no coverage claim), so `llm_only` CWEs now run. The
+targets of a language are its supported CWEs with an LLM route. Off-target and `CWE-Other`
+proposals are dropped and counted (`off_target_proposals`), not a reason to reject the whole
+reply. The CSV pipeline's discovery path is unchanged.
+
 ### P07 — Triage cost controls
 
 **Work.** Evidence digest and the `triage_cache` table; the cache lookup in front of
