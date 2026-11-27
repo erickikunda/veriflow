@@ -221,6 +221,36 @@ def profile_list_command(ctx: typer.Context):
     perform(operation)
 
 
+@app.command("cwes")
+def cwes_command(
+    ctx: typer.Context,
+    default_cwe: Annotated[
+        list[str] | None, typer.Option(help="Operator default CWE; repeat for more")
+    ] = None,
+    cwe: Annotated[list[str] | None, typer.Option(help="Requested CWE; repeat for more")] = None,
+    cwe_mode: Annotated[str, typer.Option(help="add or replace")] = "add",
+    language: Annotated[
+        list[str] | None, typer.Option(help="Changed-source language; repeat for more")
+    ] = None,
+):
+    """Show PR-scan CWE routes, or resolve an effective CWE set; runs no tool."""
+    from veriflow.pr_scan_cwes import catalog_summary, resolve, support
+
+    def operation():
+        store = ctx.obj if ctx.obj.database.is_file() else None
+        if not (default_cwe or cwe or language):
+            return catalog_summary(store)
+        resolved = resolve(default_cwe or [], cwe, cwe_mode)
+        return {
+            "schema_version": "1",
+            "report_kind": "pr_scan_cwe_resolution",
+            "cwes": resolved,
+            **support(resolved["effective"], language or [], store),
+        }
+
+    perform(operation)
+
+
 @app.command("profile-scaffold")
 def profile_scaffold_command(
     name: str,

@@ -1,0 +1,15 @@
+{
+  "schema_version": "1",
+  "scope": "A listed CWE has a scan route; a route is not coverage of the weakness.",
+  "cwes": [
+    {"id": "CWE-22", "name": "Path traversal", "llm_discovery": true},
+    {"id": "CWE-78", "name": "OS command injection", "llm_discovery": true},
+    {"id": "CWE-79", "name": "Cross-site scripting", "llm_discovery": true},
+    {"id": "CWE-89", "name": "SQL injection", "llm_discovery": true},
+    {"id": "CWE-94", "name": "Code injection", "llm_discovery": true},
+    {"id": "CWE-502", "name": "Deserialization of untrusted data", "llm_discovery": true},
+    {"id": "CWE-601", "name": "Open redirect", "llm_discovery": true},
+    {"id": "CWE-611", "name": "XML external entity reference", "llm_discovery": true},
+    {"id": "CWE-918", "name": "Server-side request forgery", "llm_discovery": true}
+  ]
+}

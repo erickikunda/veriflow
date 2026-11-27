@@ -1,5 +1,17 @@
 # Implementation progress through Slice 165
 
+## PR scan P00 — CWE catalog and effective CWE resolution
+
+[PR scan P00](pr-scan-p00.md) starts the [PR scan plan](../plans/pr-scan-implementation-plan.md),
+which comes before fleet F04. `pr_scan_cwes.py` normalizes CWE input (`89` → `CWE-89`) with field
+errors that do not repeat the value, resolves the effective set (`add` by default, or
+`replace`), and gives one support row for each CWE and changed language:
+`deterministic_and_llm`, `deterministic_only`, `llm_only`, `unsupported` or
+`no_changed_source`, with `unsupported_cwes`. Deterministic routes come from the profile
+catalog's `cwe_scope`; seven packaged profiles that had `null` now name their CWE (CWE-78,
+CWE-89 or CWE-94), and the golden profile file is regenerated. `veriflow cwes` prints the
+catalog or a resolution. A route is not coverage. No GitHub access, scan or API exists yet.
+
 ## Fleet F03 — Queue, leases, events and reconciliation
 
 [Fleet F03](fleet-f03.md) adds `QueueService`, the one transition layer for fleet jobs: fair

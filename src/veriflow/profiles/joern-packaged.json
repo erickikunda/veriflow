@@ -11,7 +11,9 @@
         }
       },
       "message": "Spring GET parameter to JDBC SQL argument flow; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-89"
+      ],
       "limitations": [
         "Public Spring GetMapping String RequestParam only; other sources omitted.",
         "Exact JDBC Statement.executeQuery(String) graph signature only.",
@@ -141,7 +143,9 @@
         }
       },
       "message": "Experimental Lookup(name) to CommandText flow; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-89"
+      ],
       "limitations": [
         "Experimental Lookup(name) parameter to CommandText assignment profile only.",
         "C# source only; dependencies, builds and other languages omitted.",
@@ -259,7 +263,9 @@
         }
       },
       "message": "Flask request input to os.system; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-78"
+      ],
       "limitations": [
         "Single-line Flask request.args/form.get(string) to os.system argument only.",
         "Top-level imports and no obvious rebinding required; aliases supported.",
@@ -393,7 +399,9 @@
         }
       },
       "message": "Express request property to builtin eval; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-94"
+      ],
       "limitations": [
         "Express graph signatures for get/post and inline callback argument 2 only.",
         "Factory import aliases are not qualified; dependencies/builds are omitted.",
@@ -512,7 +520,9 @@
         }
       },
       "message": "Go HTTP form input to shell command text; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-78"
+      ],
       "limitations": [
         "net/http Request FormValue/PostFormValue graph signatures only.",
         "os/exec.Command with literal sh/bash or /bin/sh /bin/bash, then -c only.",
@@ -557,7 +567,9 @@
         }
       },
       "message": "Environment value to shell command text; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-78"
+      ],
       "limitations": [
         "std::env::var literal key to chained shell command argument profile only.",
         "Dependency-free root Cargo crate with one explicit binary only.",
@@ -608,7 +620,9 @@
         }
       },
       "message": "Command-line argument to system command text; discovery only.",
-      "cwe_scope": null,
+      "cwe_scope": [
+        "CWE-78"
+      ],
       "limitations": [
         "Global main second char**/char*[] parameter, positive decimal index reads only.",
         "C++ system namespace/signature is unresolved; libc identity is unqualified.",
