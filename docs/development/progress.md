@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P03 — REST API, persistence and worker
+
+[PR scan P03](pr-scan-p03.md) adds `veriflow serve`, migration `0013` and hashed API tokens
+limited by `host/owner/repo` patterns. `POST /v1/pr-scans` makes no network call and returns in
+less than 300 ms. It honours `Idempotency-Key`, returns the same run for a duplicate in flight,
+and can wait up to 60 s. One worker runs each scan metered. After reading the PR metadata, the
+worker reuses a finished result for the same head and inputs, with no archive download and no
+model call. A restarted scan resumes in place with no second charge. 14 routes cover the
+result, events, candidates, reports, cancel, rescan, preview, history, catalog and probes.
+Errors name fields, never values. No comment or GitHub Action exists yet.
+
 ## PR scan P02 — PR scan orchestrator (CLI)
 
 [PR scan P02](pr-scan-p02.md) adds `veriflow pr-scan`. It resolves the CWE set and checks

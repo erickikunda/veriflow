@@ -9,7 +9,17 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import JSON, BigInteger, ForeignKey, String, UniqueConstraint, create_engine, event
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    create_engine,
+    event,
+)
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -257,6 +267,57 @@ class BenchmarkScorecard(Base):
     dataset_id: Mapped[str] = mapped_column(String(100), index=True)
     created_at: Mapped[str] = mapped_column(String(40))
     content: Mapped[dict] = mapped_column(JSON)
+
+
+class ApiToken(Base):
+    """A PR-scan API caller; only the SHA-256 of the token is stored."""
+
+    __tablename__ = "api_tokens"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    label: Mapped[str] = mapped_column(String(100))
+    repo_patterns: Mapped[list] = mapped_column(JSON)
+    may_comment: Mapped[bool] = mapped_column(Boolean)
+    rate_limit_per_minute: Mapped[int] = mapped_column(Integer)
+    disabled: Mapped[bool] = mapped_column(Boolean)
+    created_at: Mapped[str] = mapped_column(String(40))
+
+
+class PrScanRequest(Base):
+    """One API PR scan; the queue row and its final state."""
+
+    __tablename__ = "pr_scan_requests"
+    __table_args__ = (UniqueConstraint("token_id", "idempotency_key"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    token_id: Mapped[str] = mapped_column(ForeignKey("api_tokens.id"))
+    idempotency_key: Mapped[str | None] = mapped_column(String(200))
+    body_sha256: Mapped[str] = mapped_column(String(64))
+    dedup_key: Mapped[str] = mapped_column(String(64), index=True)
+    request_key: Mapped[str | None] = mapped_column(String(64), index=True)
+    repository: Mapped[str] = mapped_column(String(400), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    pr_url: Mapped[str] = mapped_column(String(2048))
+    request: Mapped[dict] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(30), index=True)
+    head_sha: Mapped[str | None] = mapped_column(String(64))
+    veriflow_run_id: Mapped[str | None] = mapped_column(String(36))
+    attempts: Mapped[int] = mapped_column(Integer)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean)
+    reused_from: Mapped[str | None] = mapped_column(String(36))
+    result_sha256: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[str] = mapped_column(String(40))
+    started_at: Mapped[str | None] = mapped_column(String(40))
+    finished_at: Mapped[str | None] = mapped_column(String(40))
+
+
+class PrScanEvent(Base):
+    __tablename__ = "pr_scan_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(ForeignKey("pr_scan_requests.id"), index=True)
+    created_at: Mapped[str] = mapped_column(String(40))
+    kind: Mapped[str] = mapped_column(String(40))
+    data: Mapped[dict] = mapped_column(JSON)
 
 
 class Store:

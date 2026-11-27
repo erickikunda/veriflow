@@ -23,7 +23,7 @@ uv build                            # wheel into dist/, required before containe
 
 CLI is `uv run veriflow <command>` (entry point `veriflow.cli:app`). `--state-dir` is a
 **global** option and goes before the subcommand. `veriflow init` creates/upgrades the SQLite
-schema via Alembic (currently `0012`); run it after adding a migration.
+schema via Alembic (currently `0013`); run it after adding a migration.
 
 `veriflow doctor` reports local prerequisites without running any tool.
 

@@ -1,0 +1,109 @@
+# PR scan API: operator guide (P03 baseline)
+
+This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
+and the routes. P10 completes it with the container image and the production limits. The API
+returns **candidates and unverified model output, never a security verdict**. Zero candidates
+does not mean that the change is safe.
+
+## 1. Install
+
+```sh
+uv sync --locked --extra api
+veriflow --state-dir /srv/veriflow init
+```
+
+## 2. Configure
+
+Write one PR-scan configuration file. It names hosts and token **references**; it never holds
+a token. A field called `token` is refused.
+
+```json
+{
+  "schema_version": "1",
+  "default_cwes": ["CWE-22", "CWE-78", "CWE-89", "CWE-918"],
+  "hosts": [
+    {"web_host": "github.com", "token_env": "VERIFLOW_GITHUB_COM_PAT",
+     "classification": "internal"},
+    {"web_host": "github.example.com", "token_file": "/run/secrets/ghe-pat",
+     "ca_bundle": "/etc/pki/corp-ca.pem", "classification": "internal"}
+  ],
+  "service": {
+    "advisory_config": "/srv/veriflow/models/triage.json",
+    "discovery_config": "/srv/veriflow/models/discovery.json",
+    "joern_home": "/opt/joern-cli",
+    "budget_micro_usd": 500000,
+    "max_requests": 200
+  }
+}
+```
+
+- Each host's PAT needs read access to the repositories (`Contents: read`, `Metadata: read`,
+  `Pull requests: read` for a fine-grained PAT).
+- The host `classification` must be in `allowed_classifications` of each model config, and
+  live model configs need `allow_source_transmission: true`.
+- Every API scan is metered: `budget_micro_usd` and `max_requests` apply to each scan.
+- Omit `discovery_config` to turn LLM discovery off.
+
+## 3. Create API tokens
+
+**Warning: the PAT can read every repository it has access to. A token's repository patterns
+are the only limit on what its holder can read through result excerpts.** Grant the smallest
+patterns that work.
+
+```sh
+veriflow --state-dir /srv/veriflow api-token-create ci-octo --repo 'github.com/octo/*'
+veriflow --state-dir /srv/veriflow api-token-list
+veriflow --state-dir /srv/veriflow api-token-disable TOKEN_ID
+```
+
+The token (`vfpr_…`) is printed once. The database keeps only its SHA-256. Patterns are
+lowercase `host/owner/repo`; `owner` and `repo` may be `*`.
+
+## 4. Serve
+
+```sh
+export VERIFLOW_GITHUB_COM_PAT=...
+veriflow --state-dir /srv/veriflow serve --config /srv/veriflow/pr-scan.json \
+  --host 127.0.0.1 --port 8080
+```
+
+One worker thread runs one scan at a time. Put a TLS reverse proxy in front, or give
+`--ssl-certfile` and `--ssl-keyfile`. At startup, scans left `running` go back to the queue and
+resume in their own directory under `<state-dir>/pr-scans/<run_id>`, with no second model
+charge.
+
+## 5. Use
+
+```sh
+curl -sS -X POST http://127.0.0.1:8080/v1/pr-scans \
+  -H "Authorization: Bearer $VERIFLOW_TOKEN" -H "Idempotency-Key: ci-1234" \
+  -H "Content-Type: application/json" \
+  -d '{"pr_url": "https://github.com/octo/app/pull/7", "cwes": ["CWE-79"], "wait_seconds": 0}'
+```
+
+`POST` makes no network call and answers `202` with `run_id`. With `wait_seconds` (up to 60),
+it answers `200` with the result if the scan ends in time. Then:
+
+| Route | Use |
+|---|---|
+| `GET /v1/pr-scans/{run_id}` | State, attempts, last step |
+| `GET /v1/pr-scans/{run_id}/result` | The result JSON; `409` until the scan ends |
+| `GET /v1/pr-scans/{run_id}/events?after=N` | Ordered events with a cursor |
+| `GET /v1/pr-scans/{run_id}/candidates/{candidate_id}` | Evidence bundle and triage history |
+| `GET /v1/pr-scans/{run_id}/reports[/{report_id}?format=…]` | Immutable profile reports |
+| `POST /v1/pr-scans/{run_id}/cancel`, `/rescan` | Stop a scan, or scan the PR again |
+| `POST /v1/pr-scans/preview` | Plan only: SHAs, languages, profiles, CWE support |
+| `GET /v1/pr-scans?repository=&number=&head_sha=&state=&cursor=` | History |
+| `GET /v1/cwes`, `/v1/config`, `/v1/health`, `/v1/ready` | Catalog, defaults, probes |
+
+A second request for a scan that is still queued or running gets the same `run_id`
+(`deduplicated: true`). A later scan of the same head commit with the same inputs reuses the
+finished result (`reused_from`) with no archive download and no model call.
+
+## 6. What this does not do yet
+
+- No PR comment or GitHub Action (P04, P05).
+- No diff-closure scope, verdict cache or prompt caching (P06–P08).
+- `/v1/ready` checks that each PAT is present and well formed; it does not ask GitHub.
+- A request body without `Content-Length` (chunked) is not bounded by the API; bound it at the
+  reverse proxy.

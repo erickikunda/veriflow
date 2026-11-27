@@ -1842,6 +1842,82 @@ def acquire_pr_command(
     perform(lambda: acquire_pull(pr_url, read_config(config), output))
 
 
+@app.command("api-token-create")
+def api_token_create_command(
+    ctx: typer.Context,
+    label: str,
+    repo: Annotated[
+        list[str], typer.Option(help="Allowed host/owner/repo pattern; owner/repo may be *")
+    ],
+    may_comment: bool = False,
+    rate_limit_per_minute: Annotated[int, typer.Option(min=1, max=10000)] = 60,
+):
+    """Create a PR-scan API token; it is printed once and only its SHA-256 is stored."""
+    from veriflow.pr_scan_service import create_token
+
+    def operation():
+        ctx.obj.initialize()
+        return create_token(ctx.obj, label, repo, may_comment, rate_limit_per_minute)
+
+    perform(operation)
+
+
+@app.command("api-token-list")
+def api_token_list_command(ctx: typer.Context):
+    """List PR-scan API tokens without their values."""
+    from veriflow.pr_scan_service import list_tokens
+
+    perform(lambda: list_tokens(ctx.obj))
+
+
+@app.command("api-token-disable")
+def api_token_disable_command(ctx: typer.Context, token_id: str):
+    """Disable one PR-scan API token; it is refused from the next request."""
+    from veriflow.pr_scan_service import disable_token
+
+    perform(lambda: disable_token(ctx.obj, token_id))
+
+
+@app.command("serve")
+def serve_command(
+    ctx: typer.Context,
+    config: Annotated[Path, typer.Option(help="PR-scan configuration with a service section")],
+    host: Annotated[str, typer.Option(help="Listen address")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8080,
+    ssl_certfile: Path | None = None,
+    ssl_keyfile: Path | None = None,
+):
+    """Serve the PR-scan REST API with one local worker; needs the api extra."""
+    from veriflow.pr_scan_config import read_config as read_pr_config
+    from veriflow.pr_scan_service import Service
+
+    def operation():
+        try:
+            import uvicorn
+
+            from veriflow.pr_scan_api import create_app
+        except ImportError:
+            raise VeriFlowError("Install the api extra to serve: uv sync --extra api") from None
+        if (ssl_certfile is None) != (ssl_keyfile is None):
+            raise VeriFlowError("Give both --ssl-certfile and --ssl-keyfile, or neither")
+        service = Service(ctx.obj, read_pr_config(config))
+        service.start()
+        try:
+            uvicorn.run(
+                create_app(service),
+                host=host,
+                port=port,
+                log_level="warning",
+                ssl_certfile=str(ssl_certfile) if ssl_certfile else None,
+                ssl_keyfile=str(ssl_keyfile) if ssl_keyfile else None,
+            )
+        finally:
+            service.stop(timeout=5)
+        return {"status": "stopped"}
+
+    perform(operation)
+
+
 @app.command("pr-scan")
 def pr_scan_command(
     ctx: typer.Context,

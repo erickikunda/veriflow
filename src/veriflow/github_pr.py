@@ -475,10 +475,12 @@ def check_changed_files(pull, files, omissions):
             raise VeriFlowError("GitHub archive does not contain a changed pull request file")
 
 
-def acquire_pull(pr_url, config, output, *, client=None, environ=None):
+def acquire_pull(pr_url, config, output, *, client=None, environ=None, pull=None):
     """Resolve one PR and write source.zip, pull-request.json, acquisition.json and input.csv.
 
-    The output directory must not exist. On failure no source.zip or input.csv remains.
+    The output directory must not exist. On failure no source.zip or input.csv remains. A
+    caller that already ran resolve_pull passes its result as pull; the archive is then read
+    by that head SHA, so the metadata and the source still name one commit.
     """
     ref = parse_pr_url(pr_url, config)
     host = config.host(ref.host)
@@ -510,7 +512,10 @@ def acquire_pull(pr_url, config, output, *, client=None, environ=None):
         "coverage_verified": False,
     }
     try:
-        pull = resolve_pull(ref, host, token, client, limits)
+        if pull is None:
+            pull = resolve_pull(ref, host, token, client, limits)
+        elif (pull["repository"], pull["number"]) != (ref.identity, ref.number):
+            raise VeriFlowError("Resolved pull request metadata names another pull request")
         with tempfile.TemporaryDirectory(prefix=".pr-acquire-", dir=output) as directory:
             root = Path(directory)
             fetch_archive(ref, host, token, client, pull["head_sha"], root / "head.tar.gz", limits)

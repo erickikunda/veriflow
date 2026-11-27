@@ -22,7 +22,13 @@ from veriflow.csv_pipeline import (
     scan_profiles,
 )
 from veriflow.domain import VeriFlowError
-from veriflow.github_pr import acquire_pull, parse_pr_url, read_pull_request
+from veriflow.github_pr import (
+    acquire_pull,
+    client_for,
+    parse_pr_url,
+    read_pull_request,
+    resolve_pull,
+)
 from veriflow.indexing import verified_source
 from veriflow.intake import process, submit
 from veriflow.joern_selection import EXTENSIONS
@@ -34,6 +40,7 @@ from veriflow.persistence import (
     TriageCall,
     exclusive_worker,
 )
+from veriflow.pr_scan_config import read_token
 from veriflow.sarif import fingerprint as sarif_fingerprint
 from veriflow.sarif import indexed
 from veriflow.triage import set_budget
@@ -418,6 +425,48 @@ def run_state(support, gaps, failure):
     return "completed_with_gaps" if gaps else "completed"
 
 
+class ScanCancelled(VeriFlowError):
+    """Raised by a cancel check between steps; calls already in flight are still recorded."""
+
+
+class ScanHooks:
+    """Callbacks for a caller that tracks the scan; every default does nothing."""
+
+    def on_resolved(self, pull):
+        """Return a finished result to reuse in place of a new scan, or None.
+
+        It runs after the PR metadata is read and before the archive is downloaded.
+        """
+        return None
+
+    def on_run(self, veriflow_run_id):
+        pass
+
+    def check_cancel(self):
+        pass
+
+
+def existing_acquisition(output):
+    """The receipt and PR metadata of a finished acquisition here, or None.
+
+    A failed acquisition is moved aside, so the next one starts in an empty directory.
+    """
+    directory = output / "acquisition"
+    if not directory.exists():
+        return None
+    try:
+        receipt = json.loads((directory / "acquisition.json").read_text())
+        if receipt.get("state") == "acquired":
+            return receipt, read_pull_request(directory, receipt)
+    except (OSError, ValueError):
+        pass
+    number = 1
+    while (output / f"acquisition-failed-{number}").exists():
+        number += 1
+    directory.rename(output / f"acquisition-failed-{number}")
+    return None
+
+
 def scan_pull_request(
     store,
     pr_url,
@@ -431,11 +480,17 @@ def scan_pull_request(
     client=None,
     environ=None,
     echo=None,
+    run_id=None,
+    resume=False,
+    hooks=None,
 ):
     """Acquire, import, scan, discover and triage one pull request; write result.json.
 
-    The CWE set is resolved before any network call. The output directory must not exist.
+    The CWE set is resolved before any network call. The output directory must not exist,
+    unless resume is set: then a finished acquisition, import, scan attempts and recorded
+    model calls in it are reused, so a restarted scan is not charged twice.
     """
+    hooks = hooks or ScanHooks()
     if triage_scope not in TRIAGE_SCOPES:
         raise VeriFlowError("triage_scope must be relevant or all")
     resolved = pr_scan_cwes.resolve(config.default_cwes, cwes, cwe_mode)
@@ -453,14 +508,16 @@ def scan_pull_request(
     try:
         output.mkdir(parents=True, mode=0o700)
     except FileExistsError:
-        raise VeriFlowError("PR scan output already exists; choose a new directory") from None
+        if not resume:
+            raise VeriFlowError("PR scan output already exists; choose a new directory") from None
     log = PipelineLog(output, echo)
     log.begin_repo("pr-scan", output)
     breaker = ProviderBreaker()
     started = time.monotonic()
     result = {
         "schema_version": SCHEMA_VERSION,
-        "run_id": None,
+        "run_id": run_id,
+        "veriflow_run_id": None,
         "state": "failed",
         "pull_request": None,
         "cwes": {**resolved, "unsupported": [], "support": []},
@@ -475,14 +532,45 @@ def scan_pull_request(
         "notice": NOTICE,
     }
     failure, entries, passes, discovery_wanted, pull, receipt = None, [], [], [], None, {}
+    cancelled = False
     support = {"languages": [], "support": [], "unsupported_cwes": [], "supported_cwes": []}
     try:
         with log.step("acquire") as record:
-            receipt = acquire_pull(
-                pr_url, config, output / "acquisition", client=client, environ=environ
-            )
-            pull = read_pull_request(output / "acquisition", receipt)
-            record.update(head_sha=receipt["head_sha"], changed_files=len(pull["files"]))
+            found = existing_acquisition(output) if resume else None
+            if found is None:
+                ref = parse_pr_url(pr_url, config)
+                client = client or client_for(host)
+                resolved_pull = resolve_pull(
+                    ref, host, read_token(host, environ), client, config.limits
+                )
+                reused = hooks.on_resolved(resolved_pull)
+                if reused is not None:
+                    record.update(action="reused_result", head_sha=resolved_pull["head_sha"])
+                else:
+                    receipt = acquire_pull(
+                        pr_url,
+                        config,
+                        output / "acquisition",
+                        client=client,
+                        environ=environ,
+                        pull=resolved_pull,
+                    )
+                    pull = read_pull_request(output / "acquisition", receipt)
+            else:
+                (receipt, pull), record["action"] = found, "reused"
+                reused = hooks.on_resolved(pull)
+            if reused is None:
+                record.update(head_sha=receipt["head_sha"], changed_files=len(pull["files"]))
+        if reused is not None:
+            log.write(step="reuse", status="completed", reused_from=reused["run_id"])
+            result = {
+                **reused,
+                "run_id": run_id or reused["run_id"],
+                "reused_from": reused["run_id"],
+            }
+            (output / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+            log.end_repo()
+            return result
         result["pull_request"] = {
             "url": pull["url"],
             "repository": pull["repository"],
@@ -494,10 +582,14 @@ def scan_pull_request(
             "draft": pull["draft"],
             "changed_files": len(pull["files"]),
             "file_list_complete": pull["file_list_complete"],
+            "repo_id": receipt["repo_id"],
         }
-        run_id = import_acquisition(store, output / "acquisition", log)
-        result["run_id"] = run_id
-        with log.step("plan", run_id=run_id) as record:
+        hooks.check_cancel()
+        veriflow_run_id = import_acquisition(store, output / "acquisition", log)
+        hooks.on_run(veriflow_run_id)
+        result["veriflow_run_id"] = veriflow_run_id
+        result["run_id"] = run_id or veriflow_run_id
+        with log.step("plan", run_id=veriflow_run_id) as record:
             languages = changed_languages(pull)
             support = pr_scan_cwes.support(resolved["effective"], languages, store)
             plan = plan_profiles(support, store)
@@ -510,13 +602,15 @@ def scan_pull_request(
             result["scope"]["languages"] = languages
             record.update(languages=languages, profiles=len(plan))
         if not options.unmetered:
-            with log.step("budget", run_id=run_id):
-                set_budget(store, run_id, options.budget_micro_usd, options.max_requests)
-        scan_profiles(store, run_id, plan, options, log, entries)
+            with log.step("budget", run_id=veriflow_run_id):
+                set_budget(store, veriflow_run_id, options.budget_micro_usd, options.max_requests)
+        scan_profiles(store, veriflow_run_id, plan, options, log, entries)
+        hooks.check_cancel()
         if discovery_wanted:
             discover(store, discovery_wanted, entries, options, log, passes, breaker)
-        _, manifest, tree = verified_source(store, run_id)
-        with log.step("label", run_id=run_id) as record:
+        hooks.check_cancel()
+        _, manifest, tree = verified_source(store, veriflow_run_id)
+        with log.step("label", run_id=veriflow_run_id) as record:
             rows = collect_candidates(
                 store, entries, ChangeIndex(pull), manifest, tree, set(resolved["effective"])
             )
@@ -527,7 +621,7 @@ def scan_pull_request(
                 duplicates=len(duplicates),
                 selected=sum(len(v) for v in selected.values()),
             )
-        with TriageStage(store, run_id, options, log, breaker) as stage:
+        with TriageStage(store, veriflow_run_id, options, log, breaker) as stage:
             for entry in entries:
                 if entry.get("attempt_id"):
                     stage.add(entry, only=selected.get(entry["attempt_id"], set()))
@@ -562,8 +656,16 @@ def scan_pull_request(
             "output_tokens": usage.get("output_tokens", 0),
             "triage_charged_micro_usd": charged,
         }
-        (output / "reports").mkdir()
-        export(store, receipt["repo_id"], run_id, entries, output / "reports", bool(passes), log)
+        (output / "reports").mkdir(exist_ok=True)
+        export(
+            store,
+            receipt["repo_id"],
+            veriflow_run_id,
+            entries,
+            output / "reports",
+            bool(passes),
+            log,
+        )
         result["reports"] = [
             {
                 "language": entry["language"],
@@ -574,6 +676,8 @@ def scan_pull_request(
             for entry in entries
             if entry.get("report_id")
         ]
+    except ScanCancelled:
+        cancelled = True
     except Exception as exc:
         failure = {"step": log.steps[-1]["step"] if log.steps else None, "error": safe_error(exc)}
         result["failure"] = failure
@@ -596,7 +700,9 @@ def scan_pull_request(
         }
         for entry in entries
     ]
-    result["state"] = run_state(support, result["coverage_gaps"], failure)
+    result["state"] = (
+        "cancelled" if cancelled else run_state(support, result["coverage_gaps"], failure)
+    )
     result["stages"] = stage_view(log.steps)
     result["duration_seconds"] = round(time.monotonic() - started, 3)
     (output / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

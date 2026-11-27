@@ -228,7 +228,7 @@ Actions OIDC token (section 9.2). All IDs are opaque. Mutations accept
 | `POST /pr-scans/preview` | Dry run with no scan and no model call: resolved SHAs, changed languages, effective CWEs and support matrix, planned profiles, scope size, cache hits, cost ceiling |
 | `GET /pr-scans/{run_id}` | State, stage progress, timings, counters, `as_of` |
 | `GET /pr-scans/{run_id}/result` | Full triage output JSON (section 7); `409` with the state while the run is not final |
-| `GET /pr-scans/{run_id}/report?format=json\|markdown\|html\|sarif\|candidates-csv` | Immutable published report through `reports.py` |
+| `GET /pr-scans/{run_id}/reports`, `GET /pr-scans/{run_id}/reports/{report_id}?format=json\|markdown\|html\|scan-csv\|candidates-csv\|sarif` | The immutable profile reports of the run through `reports.py`; non-JSON formats download as attachments with a sandbox CSP. A PR-level Markdown/HTML rendering comes with the comment renderer in P04 |
 | `GET /pr-scans/{run_id}/candidates/{candidate_id}` | One candidate: evidence bundle, gate results, triage history |
 | `GET /pr-scans/{run_id}/events?after=` | Ordered event feed with a cursor; optional server-sent events |
 | `POST /pr-scans/{run_id}/cancel` | Stop the run; calls in flight finish and are recorded |
@@ -240,7 +240,7 @@ Actions OIDC token (section 9.2). All IDs are opaque. Mutations accept
 | `GET /cwes` | CWE catalog with the support status for each language, and the default list |
 | `GET /config` | Defaults and limits with no secret: default CWEs, modes, model identity, budget ceilings |
 | `GET /usage?from=&to=` | Tokens, micro-USD, calls and cache hits for each day and token |
-| `GET /health`, `GET /ready` | Process alive; ready means schema current, Joern present, each host's PAT accepted, worker running. It cannot prove comment write access before the first comment |
+| `GET /health`, `GET /ready` | Process alive; ready means schema present, Joern home present, each host's PAT present and well formed, worker running. GitHub is not asked to accept the PAT, and comment write access cannot be proved before the first comment |
 
 `wait_seconds` keeps the API response short by default. A CI job can poll `GET /pr-scans/{id}`
 or read `/events`. A later slice can add an outbound webhook when a run is final.
@@ -284,11 +284,13 @@ or read `/events`. A later slice can add an outbound webhook when a run is final
 
 ## 8. Persistence, execution and security
 
-**Persistence.** One SQLite migration, `0013`:
+**Persistence.** SQLite migration `0013` (P03) adds the first three tables; P04 adds
+`pr_comments` and P07 adds `triage_cache`, each in its own migration:
 
-- `pr_scan_requests`: run ID, request key, idempotency key, token ID, normalized PR URL, repo,
-  number, base and head SHA, raw and effective CWE inputs, modes, config digest, state, error
-  code, timestamps. The row links to the existing `runs` row.
+- `pr_scan_requests`: run ID, token ID, idempotency key, body digest, in-flight dedup key,
+  request key (set after the PR is resolved), repository, number, PR URL, the normalized
+  request, state, head SHA, the internal VeriFlow run ID, attempts, cancel flag, `reused_from`,
+  result digest, error, timestamps.
 - `pr_scan_events`: ordered events for each run.
 - `triage_cache`: evidence digest → triage call ID, model config digest, created time.
 - `pr_comments`: `host/owner/repo#number`, GitHub comment ID, last run ID, last head SHA, SHA-256
@@ -299,9 +301,17 @@ or read `/events`. A later slice can add an outbound webhook when a run is final
 **Execution.** `veriflow serve` starts FastAPI and a bounded worker pool in one process. The
 queue is the `pr_scan_requests` table. The default is one Joern job at a time and up to four
 triage calls; the operator can raise both. At startup, rows left `running` go back to `queued`;
-triage rows left in flight become `unknown`, as `mark_interrupted` does today. The worker holds
-the state directory's `exclusive_worker` lock, so the CLI and the API do not write at the same
-time. SQLite runs in WAL mode so that reads do not wait for the worker.
+triage rows left in flight become `unknown`, as `mark_interrupted` does today. A requeued run
+resumes in its own output directory, so its acquisition, import, scan attempts and recorded
+model calls are reused and nothing is charged twice. The worker does not hold the
+`exclusive_worker` lock for a whole scan; the import and scan steps take it as they do for the
+CLI, so the CLI and the API take turns step by step. SQLite runs in WAL mode so that reads do not
+wait for the worker.
+
+As built in P03, `POST` makes no network call, so it can only dedup a run that is still queued
+or running with the same inputs. The request key needs the head SHA, so the worker computes it
+after it reads the PR metadata and before it downloads the archive; a finished run with the
+same key is then reused (`reused_from`) with no archive download and no model call.
 
 **Security.**
 
@@ -548,9 +558,11 @@ stays visible. A fixture repository with a native acceptance script in a contain
 
 ### P03 — REST API, persistence and worker
 
-**Work.** Migration `0013`, `veriflow serve`, the worker pool, all routes of section 6 except
-`compare` and `usage`, token commands (`veriflow api-token create|list|disable`), idempotency,
-request dedup, `wait_seconds`, startup recovery, a golden OpenAPI file.
+**Work.** Migration `0013`, `veriflow serve`, one worker thread, all routes of section 6 except
+`compare`, `usage` and the comment routes, token commands (`veriflow api-token-create`,
+`api-token-list`, `api-token-disable`), idempotency, in-flight dedup and request-key reuse,
+`wait_seconds`, cancel, rescan, startup recovery with resume in place, a golden OpenAPI file, and
+an `api` extra (FastAPI, uvicorn).
 
 **Acceptance.** `POST` returns in less than 300 ms with a slow fake worker. The same
 idempotency key with a different body gives `409`. The same request key gives the existing run.

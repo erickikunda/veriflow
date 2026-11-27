@@ -32,6 +32,10 @@ traceproof = "veriflow.cli:app"
 gcs = [
     "google-cloud-storage>=3.4,<4",
 ]
+api = [
+    "fastapi>=0.162,<1",
+    "uvicorn>=0.54,<1",
+]
 fleet = [
     "authlib>=1.9.4,<2",
     "fastapi>=0.162,<1",

@@ -1241,6 +1241,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+api = [
+    { name = "fastapi" },
+    { name = "uvicorn" },
+]
 fleet = [
     { name = "authlib" },
     { name = "fastapi" },
@@ -1265,6 +1269,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.16,<2" },
     { name = "authlib", marker = "extra == 'fleet'", specifier = ">=1.9.4,<2" },
+    { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.162,<1" },
     { name = "fastapi", marker = "extra == 'fleet'", specifier = ">=0.162,<1" },
     { name = "google-cloud-storage", marker = "extra == 'fleet'", specifier = ">=3.4,<4" },
     { name = "google-cloud-storage", marker = "extra == 'gcs'", specifier = ">=3.4,<4" },
@@ -1284,9 +1289,10 @@ requires-dist = [
     { name = "tree-sitter-rust", specifier = ">=0.24,<0.25" },
     { name = "tree-sitter-typescript", specifier = ">=0.23,<0.24" },
     { name = "typer", specifier = ">=0.16,<1" },
+    { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.54,<1" },
     { name = "uvicorn", marker = "extra == 'fleet'", specifier = ">=0.54,<1" },
 ]
-provides-extras = ["gcs", "fleet"]
+provides-extras = ["gcs", "api", "fleet"]
 
 [package.metadata.requires-dev]
 dev = [

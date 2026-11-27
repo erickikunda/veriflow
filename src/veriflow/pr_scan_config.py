@@ -108,11 +108,33 @@ class Host(StrictModel):
         return (self.web_host, f"codeload.{self.web_host}")
 
 
+class Service(StrictModel):
+    """`veriflow serve` settings. API scans are always metered with a budget per request."""
+
+    advisory_config: str
+    advisory_replay: str | None = None
+    discovery_config: str | None = None
+    discovery_replay: str | None = None
+    joern_home: str
+    joern_repair_dir: str | None = None
+    rust_home: str | None = None
+    budget_micro_usd: Annotated[int, Field(ge=0, le=10**12)]
+    max_requests: Annotated[int, Field(ge=0, le=10000)] = 200
+    triage_concurrency: Annotated[int, Field(ge=1, le=32)] = 4
+    extraction_timeout_seconds: Annotated[int, Field(ge=1, le=3600)] = 300
+    query_timeout_seconds: Annotated[int, Field(ge=1, le=3600)] = 600
+    joern_heap_mb: Annotated[int, Field(ge=1024, le=262144)] = 2048
+    max_queue_depth: Annotated[int, Field(ge=1, le=10000)] = 100
+    max_wait_seconds: Annotated[int, Field(ge=0, le=60)] = 60
+    check_connectivity: bool = True
+
+
 class PrScanConfig(StrictModel):
     schema_version: Literal["1"]
     default_cwes: Annotated[list[str], Field(max_length=64)]
     hosts: Annotated[list[Host], Field(min_length=1, max_length=16)]
     limits: Limits = Limits()
+    service: Service | None = None
 
     @field_validator("default_cwes")
     @classmethod
