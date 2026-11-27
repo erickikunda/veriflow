@@ -562,6 +562,17 @@ For archives without VCS, provide access-controlled source views addressed by sn
 
 If “Archive bucket” means the GCS **Archive storage class**, data is available with low-latency access; it does not require a Glacier-style restoration workflow. Retrieval/operation costs and a 365-day minimum storage duration still matter. Fetch once per object generation and digest, then reuse an approved warm copy. Do not modify source retention or lifecycle rules. [Google Cloud storage classes](https://docs.cloud.google.com/storage/docs/storage-classes).
 
+### GitHub pull request acquisition
+
+`veriflow acquire-pr` reads one pull request from a configured GitHub host (github.com,
+Enterprise Server or Enterprise Cloud) with that host's PAT, fetches the head commit tarball and
+writes the same output as `acquire-git`, with receipt kind `github_pr` and a digest-bound
+`pull-request.json` of changed files and head-side line ranges. The token goes only to the
+host's API base; the archive redirect is followed once, to an allowed archive host, without the
+token. Intake binds the snapshot to the receipt's inventory digest. The receipt does not
+authenticate GitHub history, and the head commit alone is acquired. See
+[PR scan plan](../plans/pr-scan-implementation-plan.md).
+
 ## 6. Workflow and scan profiles
 
 ```text

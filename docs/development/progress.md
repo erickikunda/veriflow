@@ -1,5 +1,17 @@
 # Implementation progress through Slice 165
 
+## PR scan P01 — GitHub PR resolution and acquisition
+
+[PR scan P01](pr-scan-p01.md) adds `veriflow acquire-pr`. A PR-scan configuration names each
+GitHub host (github.com, Enterprise Server or Enterprise Cloud) with its API base, archive
+hosts, a token reference (never a token) and limits. One pull request is resolved and bound to
+one head SHA (a moving head is refused). Its changed files get head-side `added`,
+`deleted_before` and `hunks` ranges, and its head tarball is repacked with recorded omissions.
+The output has the `acquire-git` layout, with receipt kind `github_pr` that intake binds by
+inventory digest. The PAT goes only to the host's API base; the archive redirect goes only to an
+allowed host and carries no token. 68 tests use a fake GitHub; the live test has not run yet.
+Nothing is scanned yet.
+
 ## PR scan P00 — CWE catalog and effective CWE resolution
 
 [PR scan P00](pr-scan-p00.md) starts the [PR scan plan](../plans/pr-scan-implementation-plan.md),

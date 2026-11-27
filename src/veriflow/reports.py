@@ -628,6 +628,8 @@ def render_report(report, format="json"):
             f"GCS: {provenance['bucket']}/{provenance['object']} "
             f"generation {provenance['generation']}"
             if provenance.get("kind") == "gcs"
+            else f"GitHub PR: {provenance['url']} head {provenance['resolved_commit']}"
+            if provenance.get("kind") == "github_pr"
             else f"Git commit: {provenance['resolved_commit']}"
         )
         metadata += (

@@ -89,7 +89,7 @@ GET /v1/pr-scans/{run_id}/result
 
 | Need | Reuse | Change |
 |---|---|---|
-| Archive bounds, manifest, snapshot identity | `artifacts.py`, `intake.py` | New source type `github_pr`; the tarball comes from the GitHub API |
+| Archive bounds, manifest, snapshot identity | `artifacts.py`, `intake.py` | Receipt kind `github_pr` on a `pvc` intake row; the tarball comes from the GitHub API |
 | Credential in the Git/HTTP environment, never in argv | `git_credentials.py`, `git_transport.py` | New PAT credential mode for a host allowlist, not one exact URL |
 | Shared CPG per snapshot and language | `joern_cpg.py` (`cpg_key`, `open_shared`, `publish`) | Key the CPG on the scope content digest, not only the snapshot (P08) |
 | Profile catalog and CWE scope | `joern_profiles.py`, `profiles/joern-packaged.json` | Fill the `cwe_scope` values that are `null` today (P00) |
@@ -512,12 +512,15 @@ reviewed.
 
 ### P01 — GitHub PR resolution and acquisition
 
-**Work.** `github_pr.py`: URL validation against the configured hosts, host and PAT config
-(github.com, Enterprise Server and Enterprise Cloud), the API base for each host, PR metadata (base, head, merge base,
-changed files with status and hunks), pagination with bounds, fork pull requests through the
-base repository. Fetch the head tarball and admit it through intake as source type `github_pr`.
-Record the provenance (repo, number, SHAs) next to the snapshot, as `acquisition_provenance.py`
-does. Map each hunk to head-side line ranges.
+**Work.** `pr_scan_config.py`: hosts (github.com, Enterprise Server, Enterprise Cloud), the API
+base and archive hosts for each, token references and limits. `github_pr.py`: URL validation
+against the configured hosts, PR metadata (base and head SHA, changed files with status and
+hunks), pagination with bounds, fork pull requests through the base repository. Fetch the head
+tarball (one redirect to an allowed archive host, without the token), repack it, and write the
+same output layout as `acquire-git`: `source.zip`, `acquisition.json` (receipt kind
+`github_pr`), `input.csv`, plus `pull-request.json` bound by digest. Intake admits it as a
+`pvc` row. Map each hunk to head-side line ranges. The merge base moves to P09 with the base
+scan.
 
 **Acceptance.** Recorded HTTP fixtures: normal, fork, renamed file, deleted file, binary file,
 too many files, too large a patch, 404, 401, redirect to another host, rate limit. Fixtures for

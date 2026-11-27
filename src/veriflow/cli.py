@@ -1829,6 +1829,19 @@ def acquire_git_command(
     )
 
 
+@app.command("acquire-pr")
+def acquire_pr_command(
+    pr_url: str,
+    output: Path,
+    config: Annotated[Path, typer.Option(help="PR-scan operator configuration JSON")],
+):
+    """Acquire one GitHub pull request head as a local archive/CSV; does not scan."""
+    from veriflow.github_pr import acquire_pull
+    from veriflow.pr_scan_config import read_config
+
+    perform(lambda: acquire_pull(pr_url, read_config(config), output))
+
+
 @app.command("acquire-git-csv")
 def acquire_git_csv_command(
     manifest: Path,
