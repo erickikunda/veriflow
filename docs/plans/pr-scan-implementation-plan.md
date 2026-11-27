@@ -635,6 +635,15 @@ when the provider returns them. Optional discovery and triage model split. `GET 
 cached decision that fails the gate on the new bundle abstains. A moved excerpt is a cache miss.
 A changed model config is a cache miss. The cost totals reconcile with `triage_calls`.
 
+As built: the cache key normalizes the whole bundle (not the request body) and adds the model
+config, adapter identity, prompt and gate versions and the review policy. A hit goes through
+the same `_finish` checks and gate with zero usage; it needs no budget and no request allowance.
+The cache is shared by every repository on the state directory: identical evidence reuses one
+decision. Prompt caching is opt-in per model config (`prompt_cache` with explicit cache
+prices), so `PROMPT_VERSION` stays 4 and unset fields stay out of config digests. The
+discovery/triage model split already exists as two configs (`advisory_config`,
+`discovery_config`).
+
 ### P08 — Scope and latency
 
 **Work.** Diff-closure scope from the tree-sitter index, with depth and file bounds. The CPG

@@ -103,6 +103,7 @@ def test_upgrade_preserves_imports(store, archive, manifest):
     batch = submit(store, manifest([row(archive)]), archive.parent, "migration")
     before = import_status(store, batch)["items"]
     with store.engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE triage_cache")
         connection.exec_driver_sql("DROP TABLE pr_comments")
         connection.exec_driver_sql("DROP TABLE pr_scan_events")
         connection.exec_driver_sql("DROP TABLE pr_scan_requests")

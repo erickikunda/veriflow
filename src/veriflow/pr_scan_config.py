@@ -184,6 +184,8 @@ class Service(StrictModel):
     max_wait_seconds: Annotated[int, Field(ge=0, le=60)] = 60
     # Skip the discovery call when no changed hunk has a marker of a target CWE.
     discovery_skip_without_marker: bool = True
+    # Reuse a stored decision for identical evidence; the evidence gate still runs on it.
+    verdict_cache: bool = True
     check_connectivity: bool = True
 
 

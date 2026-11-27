@@ -83,12 +83,31 @@ class Decision(StrictModel):
 class Usage(StrictModel):
     input_tokens: int = Field(ge=0, le=1_000_000_000)
     output_tokens: int = Field(ge=0, le=1_000_000_000)
+    # Provider-reported prompt-cache tokens; None when the provider reported none.
+    cached_input_tokens: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    cache_write_tokens: int | None = Field(default=None, ge=0, le=1_000_000_000)
 
 
 class Reply(StrictModel):
     status: Literal["completed", "refused", "incomplete", "invalid_output"]
     decision: Decision | None = None
     usage: Usage | None = None
+
+
+CACHE_FIELDS = ("prompt_cache", "cache_read_micro_usd_per_1k", "cache_write_micro_usd_per_1k")
+
+
+def evidence_text(bundle, requirements, config):
+    """The user content: requirements first with prompt caching (a stable prefix)."""
+    if not config.prompt_cache:
+        return canonical({"bundle": bundle, "requirements": requirements}).decode()
+    return (
+        '{"requirements":'
+        + canonical(requirements).decode()
+        + ',"bundle":'
+        + canonical(bundle).decode()
+        + "}"
+    )
 
 
 class ModelConfig(StrictModel):
@@ -105,6 +124,29 @@ class ModelConfig(StrictModel):
     input_micro_usd_per_1k: int = Field(default=0, ge=0, le=1_000_000_000)
     output_micro_usd_per_1k: int = Field(default=0, ge=0, le=1_000_000_000)
     ollama_context_tokens: int = Field(default=32768, ge=4096, le=131072)
+    # Opt-in prompt caching: static requirements before the bundle, and Anthropic breakpoints.
+    prompt_cache: bool = False
+    cache_read_micro_usd_per_1k: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    cache_write_micro_usd_per_1k: int | None = Field(default=None, ge=0, le=1_000_000_000)
+
+    def model_dump(self, **kwargs):
+        """Unset cache fields stay out of dumps, so earlier config digests do not change."""
+        data = super().model_dump(**kwargs)
+        for name in CACHE_FIELDS:
+            if name in data and data[name] == type(self).model_fields[name].default:
+                data.pop(name)
+        return data
+
+    @model_validator(mode="after")
+    def cache_prices(self):
+        if self.prompt_cache:
+            if self.provider not in {"openai", "anthropic"}:
+                raise ValueError("Prompt caching is available for OpenAI and Anthropic only")
+            if self.cache_read_micro_usd_per_1k is None or (
+                self.provider == "anthropic" and self.cache_write_micro_usd_per_1k is None
+            ):
+                raise ValueError("Prompt caching needs explicit cache read (and write) prices")
+        return self
 
     @model_validator(mode="after")
     def live_policy(self):
@@ -183,12 +225,7 @@ def request_body(bundle, config, *, review_policy=None, store=None):
                 {"role": "system", "content": INSTRUCTIONS},
                 {
                     "role": "user",
-                    "content": canonical(
-                        {
-                            "bundle": bundle,
-                            "requirements": evidence_requirements,
-                        }
-                    ).decode(),
+                    "content": evidence_text(bundle, evidence_requirements, config),
                 },
             ],
             "options": {
@@ -207,21 +244,23 @@ def request_body(bundle, config, *, review_policy=None, store=None):
             )
         return body
     if config.provider == "anthropic":
+        content = evidence_text(bundle, evidence_requirements, config)
+        system = INSTRUCTIONS
+        if config.prompt_cache:
+            # Two breakpoints: the instructions, then the instructions plus requirements.
+            prefix = '{"requirements":' + canonical(evidence_requirements).decode()
+            system = [
+                {"type": "text", "text": INSTRUCTIONS, "cache_control": {"type": "ephemeral"}}
+            ]
+            content = [
+                {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": content[len(prefix) :]},
+            ]
         return {
             "model": config.model,
             "max_tokens": config.max_output_tokens,
-            "system": INSTRUCTIONS,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": canonical(
-                        {
-                            "bundle": bundle,
-                            "requirements": evidence_requirements,
-                        }
-                    ).decode(),
-                }
-            ],
+            "system": system,
+            "messages": [{"role": "user", "content": content}],
             "output_config": {
                 "format": {"type": "json_schema", "schema": anthropic_schema(schema)}
             },
@@ -230,12 +269,7 @@ def request_body(bundle, config, *, review_policy=None, store=None):
         "model": config.model,
         "store": False,
         "instructions": INSTRUCTIONS,
-        "input": canonical(
-            {
-                "bundle": bundle,
-                "requirements": evidence_requirements,
-            }
-        ).decode(),
+        "input": evidence_text(bundle, evidence_requirements, config),
         "tools": [],
         "truncation": "disabled",
         "max_output_tokens": config.max_output_tokens,
@@ -431,16 +465,21 @@ def parse_anthropic_response(raw):
     usage_doc = doc.get("usage")
     usage = None
     if usage_doc is not None:
-        usage = Usage.model_validate(
-            {key: usage_doc[key] for key in ("input_tokens", "output_tokens")}
-        )
-        # No cache is requested. Unexpected cache charges have no configured tariff.
-        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+        cache = {}
+        for key, name in (
+            ("cache_read_input_tokens", "cached_input_tokens"),
+            ("cache_creation_input_tokens", "cache_write_tokens"),
+        ):
             value = usage_doc.get(key, 0)
             if type(value) is not int or value < 0:
                 raise ValueError("Invalid cache usage")
             if value:
-                usage = None
+                cache[name] = value
+        # Anthropic input_tokens excludes cache reads and writes; usage_cost prices them, and
+        # without configured cache prices the full reservation is kept.
+        usage = Usage.model_validate(
+            {key: usage_doc[key] for key in ("input_tokens", "output_tokens")} | cache
+        )
     if doc.get("stop_reason") == "refusal":
         return Reply(status="refused", usage=usage)
     if doc.get("stop_reason") != "end_turn":
@@ -462,11 +501,16 @@ def parse_anthropic_response(raw):
 
 def parse_openai_response(raw):
     doc = json.loads(raw)
-    usage = (
-        Usage.model_validate({key: doc["usage"][key] for key in ("input_tokens", "output_tokens")})
-        if doc.get("usage")
-        else None
-    )
+    usage = None
+    if doc.get("usage"):
+        cached = (doc["usage"].get("input_tokens_details") or {}).get("cached_tokens") or 0
+        if type(cached) is not int or cached < 0:
+            raise ValueError("Invalid cache usage")
+        # OpenAI input_tokens includes cached tokens; usage_cost prices the cached part.
+        usage = Usage.model_validate(
+            {key: doc["usage"][key] for key in ("input_tokens", "output_tokens")}
+            | ({"cached_input_tokens": cached} if cached else {})
+        )
     if doc.get("status") != "completed":
         return Reply(status="incomplete", usage=usage)
     content = [

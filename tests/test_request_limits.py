@@ -44,6 +44,7 @@ def test_migration_defaults_existing_budget_and_preserves_history(store, evidenc
     adapter = FakeAdapter()
     first = triage(store, bundle, policy(), adapter, "before-upgrade")
     with store.engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE triage_cache")
         connection.exec_driver_sql("DROP TABLE pr_comments")
         connection.exec_driver_sql("DROP TABLE pr_scan_events")
         connection.exec_driver_sql("DROP TABLE pr_scan_requests")

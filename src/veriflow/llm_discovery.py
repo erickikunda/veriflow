@@ -852,7 +852,7 @@ def _record_live(
     max_output_tokens=None,
     timeout_seconds=None,
 ):
-    from veriflow.triage import cost_micro_usd, counted_requests
+    from veriflow.triage import cost_micro_usd, counted_requests, usage_cost
 
     if not request_key.strip() or len(request_key) > 200:
         raise VeriFlowError("Discovery key must contain 1-200 characters")
@@ -975,15 +975,12 @@ def _record_live(
             sleep,
         )
         state = reply.status
-        if reply.usage is not None:
-            charged = cost_micro_usd(
-                reply.usage.input_tokens,
-                reply.usage.output_tokens,
-                config,
-            )
-            result["usage"] = reply.usage.model_dump()
+        priced = usage_cost(reply.usage, config) if reply.usage is not None else None
+        if priced is not None:
+            charged = priced
+            result["usage"] = reply.usage.model_dump(exclude_none=True)
         else:
-            result["accounting_note"] = "Usage missing; full reservation retained"
+            result["accounting_note"] = "Usage missing or unpriced; full reservation retained"
         if charged > reservation:
             # Unmetered runs record the overrun and keep the answer; metered runs stop.
             result["reservation_exceeded_micro_usd"] = charged - reservation

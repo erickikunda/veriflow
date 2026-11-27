@@ -1,4 +1,4 @@
-# PR scan API: operator guide (P05 baseline)
+# PR scan API: operator guide (P07 baseline)
 
 This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
 and the routes. P10 completes it with the container image and the production limits. The API
@@ -47,6 +47,17 @@ a token. A field called `token` is refused.
   no hunk contains a marker of a target CWE. That skip is a coverage gap in the result
   (`llm_discovery_not_completed`, `skipped_no_marker`), not a negative finding. Set
   `"discovery_skip_without_marker": false` in `service` to always call the model.
+- The verdict cache (`"verdict_cache": true`, the default) reuses a stored model decision when
+  the evidence bundle, model config, prompt, gate and review policy are the same, for example an
+  unchanged flow in a new push, or the same code in another repository on this server. The
+  evidence gate runs on the reused decision again, and a hit costs nothing. The result marks it
+  `triage.source: cache` with `cached_from`.
+- Prompt caching is opt-in in a model config: `"prompt_cache": true` with
+  `cache_read_micro_usd_per_1k` (OpenAI and Anthropic) and `cache_write_micro_usd_per_1k`
+  (Anthropic). It puts the static requirements before the bundle and, for Anthropic, marks
+  cache breakpoints. Cache tokens that a provider reports without a configured price keep the
+  full reservation. `GET /v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` shows a token's calls, cache
+  hits, tokens and recorded charges by day.
 
 ## 3. Create API tokens
 

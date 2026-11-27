@@ -25,6 +25,7 @@ from veriflow.persistence import (
     DiscoveryCall,
     Run,
     TriageBudget,
+    TriageCache,
     TriageCall,
     calls_may_be_in_flight,
     exclusive_worker,
@@ -36,6 +37,33 @@ def cost_micro_usd(input_tokens, output_tokens, config):
     return (
         input_tokens * config.input_micro_usd_per_1k
         + output_tokens * config.output_micro_usd_per_1k
+        + 999
+    ) // 1000
+
+
+def usage_cost(usage, config):
+    """The charge for reported usage, or None when cache tokens have no configured price."""
+    cached, written = usage.cached_input_tokens or 0, usage.cache_write_tokens or 0
+    if not cached and not written:
+        return cost_micro_usd(usage.input_tokens, usage.output_tokens, config)
+    if config.provider == "openai":
+        if config.cache_read_micro_usd_per_1k is None:
+            # Charging cached tokens at the full rate never undercounts.
+            return cost_micro_usd(usage.input_tokens, usage.output_tokens, config)
+        full = max(usage.input_tokens - cached, 0)
+        return (
+            full * config.input_micro_usd_per_1k
+            + cached * config.cache_read_micro_usd_per_1k
+            + usage.output_tokens * config.output_micro_usd_per_1k
+            + 999
+        ) // 1000
+    if config.cache_read_micro_usd_per_1k is None or config.cache_write_micro_usd_per_1k is None:
+        return None
+    return (
+        usage.input_tokens * config.input_micro_usd_per_1k
+        + cached * config.cache_read_micro_usd_per_1k
+        + written * config.cache_write_micro_usd_per_1k
+        + usage.output_tokens * config.output_micro_usd_per_1k
         + 999
     ) // 1000
 
@@ -143,6 +171,49 @@ class PendingTriage:
     review_policy: str | None
     reservation: int
     result: dict
+    # A verdict-cache hit: the stored decision to check again, and the digest to cache under.
+    cached: dict | None = None
+    evidence_sha256: str | None = None
+
+
+VOLATILE = {
+    "run_id",
+    "repo_id",
+    "snapshot_id",
+    "attempt_id",
+    "candidate_fingerprint",
+    "bundle_id",
+    "sarif_sha256",
+}
+
+
+def stable(value):
+    """The value without run, snapshot and candidate identifiers, at any depth."""
+    if isinstance(value, dict):
+        return {k: stable(v) for k, v in value.items() if k not in VOLATILE}
+    if isinstance(value, list):
+        return [stable(item) for item in value]
+    return value
+
+
+def evidence_sha256(bundle, config_identity, adapter_identity, review_policy, preflight):
+    """The verdict-cache key: the same evidence, model, prompt, gate and policy, in any run.
+
+    Paths, line numbers and source text stay in the key, so moved or changed code misses.
+    """
+    return hashlib.sha256(
+        canonical(
+            {
+                "bundle": stable(bundle),
+                "config": config_identity,
+                "adapter": adapter_identity,
+                "prompt_version": PROMPT_VERSION,
+                "gate_version": GATE_VERSION,
+                "review_policy": review_policy,
+                "review_preflight": stable(preflight),
+            }
+        )
+    ).hexdigest()
 
 
 def check_key(key):
@@ -193,6 +264,7 @@ def prepare_triage(
     unmetered=False,
     allow_degraded_evidence=False,
     defer=False,
+    cache=False,
 ):
     """Reserve one request under the worker lock, for a provider call made without it.
 
@@ -214,6 +286,7 @@ def prepare_triage(
             allow_degraded_evidence=allow_degraded_evidence,
             sweep=False,
             defer=defer,
+            cache=cache,
         )
 
 
@@ -241,7 +314,12 @@ def counted_requests(session, run_id):
     return session.scalar(
         select(func.count())
         .select_from(TriageCall)
-        .where(TriageCall.run_id == run_id, TriageCall.state != "rate_limited")
+        .where(
+            TriageCall.run_id == run_id,
+            TriageCall.state != "rate_limited",
+            # A verdict-cache hit sent nothing to a provider.
+            func.coalesce(TriageCall.result["source"].as_string(), "") != "cache",
+        )
     ) + session.scalar(
         select(func.count())
         .select_from(DiscoveryCall)
@@ -272,6 +350,7 @@ def _prepare(
     allow_degraded_evidence,
     sweep,
     defer,
+    cache=False,
 ):
     bundle = get_bundle(store, bundle_id)
     if bundle["classification"] not in config.allowed_classifications:
@@ -310,6 +389,11 @@ def _prepare(
             }
         )
     ).hexdigest()
+    evidence = (
+        evidence_sha256(bundle, policy_identity, adapter.identity, review_policy, preflight)
+        if cache
+        else None
+    )
     # Deliberately conservative estimate; includes schema, prompt and framing allowance.
     estimated_input = len(canonical(body)) + 4096
     reservation = cost_micro_usd(estimated_input, config.max_output_tokens, config)
@@ -332,18 +416,6 @@ def _prepare(
         budget = session.get(TriageBudget, run_id)
         if budget is None and not unmetered:
             raise VeriFlowError("Configure a run triage budget before requesting triage")
-        requests = counted_requests(session, run_id)
-        if not unmetered and requests >= budget.max_requests:
-            raise VeriFlowError("Run triage request limit exhausted; no provider was invoked")
-        spent = session.scalar(
-            select(func.coalesce(func.sum(TriageCall.charged_micro_usd), 0)).where(
-                TriageCall.run_id == run_id
-            )
-        ) + session.scalar(
-            select(func.coalesce(func.sum(DiscoveryCall.charged_micro_usd), 0)).where(
-                DiscoveryCall.run_id == run_id
-            )
-        )
         degraded = []
         if bundle["status"] != "ready":
             degraded.append("bundle_" + ";".join(bundle.get("gaps", []) or ["partial"]))
@@ -355,8 +427,30 @@ def _prepare(
             preflight is None
             and not requirements(bundle["rule_id"], bundle_engine(bundle))["supported"]
         )
+        blocked = (degraded or unsupported) and not allow_degraded_evidence
+        hit = None
+        if evidence is not None and not blocked:
+            entry = session.get(TriageCache, evidence)
+            source = session.get(TriageCall, entry.call_id) if entry else None
+            if source is not None and (source.result or {}).get("decision"):
+                hit = source
+        requests = counted_requests(session, run_id)
+        if hit is None and not unmetered and requests >= budget.max_requests:
+            raise VeriFlowError("Run triage request limit exhausted; no provider was invoked")
+        spent = session.scalar(
+            select(func.coalesce(func.sum(TriageCall.charged_micro_usd), 0)).where(
+                TriageCall.run_id == run_id
+            )
+        ) + session.scalar(
+            select(func.coalesce(func.sum(DiscoveryCall.charged_micro_usd), 0)).where(
+                DiscoveryCall.run_id == run_id
+            )
+        )
         state = "running"
-        if degraded and not allow_degraded_evidence:
+        if hit is not None:
+            # Nothing is sent, so nothing is reserved; the decision is checked again in _finish.
+            reservation = 0
+        elif degraded and not allow_degraded_evidence:
             state, reservation = "incomplete_evidence", 0
         elif unsupported and not allow_degraded_evidence:
             state, reservation = "unsupported_rule", 0
@@ -399,6 +493,8 @@ def _prepare(
             "unsupported_rule_accepted": bool(unsupported and allow_degraded_evidence),
             "metered": not unmetered,
         }
+        if hit is not None:
+            result.update(source="cache", cached_from=hit.id, adapter_identity="verdict-cache")
         if review_policy is not None:
             result.update(
                 review_policy=review_policy,
@@ -420,7 +516,28 @@ def _prepare(
         )
     if state != "running":
         return {**result, "state": state, "accounted_micro_usd": 0}
-    return PendingTriage(identity, body, bundle, config, review_policy, reservation, result)
+    return PendingTriage(
+        identity,
+        body,
+        bundle,
+        config,
+        review_policy,
+        reservation,
+        result,
+        cached=dict(hit.result["decision"]) if hit is not None else None,
+        evidence_sha256=evidence,
+    )
+
+
+def cached_reply(pending):
+    """The stored decision as a zero-usage reply; _finish gates it as it would a live reply."""
+    from veriflow.models import Reply, Usage
+
+    return Reply(
+        status="completed",
+        decision=Decision.model_validate(pending.cached),
+        usage=Usage(input_tokens=0, output_tokens=0),
+    )
 
 
 def _finish(store, pending, outcome):
@@ -430,9 +547,11 @@ def _finish(store, pending, outcome):
     try:
         reply = outcome()
         state = reply.status
+        priced = usage_cost(reply.usage, config) if reply.usage is not None else None
         if reply.usage is not None:
-            charged = cost_micro_usd(reply.usage.input_tokens, reply.usage.output_tokens, config)
-            result["usage"] = reply.usage.model_dump()
+            result["usage"] = reply.usage.model_dump(exclude_none=True)
+        if priced is not None:
+            charged = priced
         if reply.status == "completed" and reply.decision is not None:
             decision = Decision.model_validate(reply.decision.model_dump())
             allowed = {snippet["id"] for snippet in bundle["snippets"]}
@@ -467,6 +586,8 @@ def _finish(store, pending, outcome):
             result["disposition"] = "abstain"
         if reply.usage is None:
             result["accounting_note"] = "Usage missing; full reservation retained"
+        elif priced is None:
+            result["accounting_note"] = "Cache tokens without a configured price; reservation kept"
     except RateLimited:
         # HTTP 429 means the provider did not process the request: nothing to charge.
         state, charged = "rate_limited", 0
@@ -479,4 +600,17 @@ def _finish(store, pending, outcome):
     with store.transaction() as session:
         call = session.get(TriageCall, identity)
         call.state, call.charged_micro_usd, call.result = state, charged, result
+        # Cache only a decision that a provider returned and that was within its reservation.
+        if (
+            pending.evidence_sha256 is not None
+            and pending.cached is None
+            and result.get("decision")
+            and state != "reservation_exceeded"
+            and session.get(TriageCache, pending.evidence_sha256) is None
+        ):
+            session.add(
+                TriageCache(
+                    evidence_sha256=pending.evidence_sha256, call_id=identity, created_at=now()
+                )
+            )
     return {**result, "state": state, "accounted_micro_usd": charged}

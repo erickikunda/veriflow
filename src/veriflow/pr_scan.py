@@ -435,7 +435,8 @@ def triage_view(row, call):
     gate = result.get("evidence_gate") or {}
     return {
         "state": call["state"],
-        "source": "model",
+        "source": result.get("source", "model"),
+        **({"cached_from": result["cached_from"]} if result.get("cached_from") else {}),
         "disposition": result.get("disposition", "abstain"),
         "model_assessment_unverified": decision.get("verdict"),
         "model_confidence_unverified": decision.get("confidence") or "not_reported",
@@ -782,16 +783,29 @@ def scan_pull_request(
         usage = Counter()
         for call in calls.values():
             usage.update(call["result"].get("usage") or {})
+        from sqlalchemy import func as sql_func
+
+        from veriflow.persistence import DiscoveryCall
+
+        with store.transaction() as session:
+            discovery_charged = session.scalar(
+                select(sql_func.coalesce(sql_func.sum(DiscoveryCall.charged_micro_usd), 0)).where(
+                    DiscoveryCall.run_id == veriflow_run_id
+                )
+            )
         result["llm"] = {
             "discovery_calls": sum(item.get("live_model_calls", 0) for item in passes),
             "discovery": passes,
             "triage_calls": triage_totals["provider_calls"],
             "triage_states": triage_totals["states"],
             "triage_stopped": triage_totals["stopped"],
-            "cache_hits": 0,
+            "cache_hits": sum(1 for c in calls.values() if c["result"].get("source") == "cache"),
             "input_tokens": usage.get("input_tokens", 0),
             "output_tokens": usage.get("output_tokens", 0),
+            "cached_input_tokens": usage.get("cached_input_tokens", 0),
             "triage_charged_micro_usd": charged,
+            "discovery_charged_micro_usd": discovery_charged,
+            "charged_micro_usd": charged + discovery_charged,
         }
         (output / "reports").mkdir(exist_ok=True)
         export(

@@ -158,6 +158,15 @@ class TriageCall(Base):
     result: Mapped[dict] = mapped_column(JSON)
 
 
+class TriageCache(Base):
+    """An evidence digest and the call whose decision may be reused; the gate always re-runs."""
+
+    __tablename__ = "triage_cache"
+    evidence_sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    call_id: Mapped[str] = mapped_column(ForeignKey("triage_calls.id"))
+    created_at: Mapped[str] = mapped_column(String(40))
+
+
 class DiscoveryCall(Base):
     __tablename__ = "discovery_calls"
     __table_args__ = (UniqueConstraint("run_id", "request_key"),)

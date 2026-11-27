@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P07 — Triage cost controls
+
+[PR scan P07](pr-scan-p07.md) adds a verdict cache (migration `0015`). The key is a digest of
+the bundle without run, snapshot and candidate IDs, plus the model config, prompt and gate
+versions and the review policy. A hit is gated again like a live reply, with no provider call,
+no charge and no request allowance. So an unchanged flow in a new push costs nothing, and moved
+code or a changed config misses. Prompt caching is opt-in per model config with explicit cache
+prices; unset fields leave existing digests unchanged. Cache tokens are reported and priced, or
+the reservation is kept. `GET /v1/usage` shows a token's calls, cache hits, tokens and charges
+by day. 13 tests; no live provider call.
+
 ## PR scan P06 — Diff-scoped LLM discovery
 
 [PR scan P06](pr-scan-p06.md) makes PR-scan LLM discovery send only changed hunks (8 lines of

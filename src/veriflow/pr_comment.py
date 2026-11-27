@@ -73,7 +73,7 @@ def blob_link(repository, head_sha, path, line):
 
 
 def triaged(candidate):
-    return candidate.get("triage", {}).get("source") == "model"
+    return candidate.get("triage", {}).get("source") in {"model", "cache"}
 
 
 def gate_passed(triage):

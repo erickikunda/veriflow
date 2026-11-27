@@ -188,6 +188,15 @@ def create_app(service):
     def config(token: Caller):
         return service.config_view()
 
+    @app.get("/v1/usage", tags=["operations"])
+    def usage(
+        token: Caller,
+        start: Annotated[str | None, Query(alias="from", max_length=10)] = None,
+        end: Annotated[str | None, Query(alias="to", max_length=10)] = None,
+    ):
+        """This token's model use by day: calls, cache hits, tokens and recorded charges."""
+        return service.usage(token, start, end)
+
     @app.get("/v1/health", tags=["operations"])
     def health():
         return {"status": "alive"}

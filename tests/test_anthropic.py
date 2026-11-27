@@ -85,12 +85,26 @@ def test_unexpected_content_and_cache_usage():
         models.parse_anthropic_response(response(content=[{"type": "tool_use"}])).status
         == "invalid_output"
     )
+    usage = models.parse_anthropic_response(
+        response(usage={"input_tokens": 10, "output_tokens": 20, "cache_creation_input_tokens": 30})
+    ).usage
+    # The cache tokens are kept; without configured cache prices they cannot be priced, so the
+    # caller keeps the full reservation, as before.
+    assert usage.cache_write_tokens == 30 and usage.cached_input_tokens is None
+    from veriflow.triage import usage_cost
+
     assert (
-        models.parse_anthropic_response(
-            response(
-                usage={"input_tokens": 10, "output_tokens": 20, "cache_creation_input_tokens": 30}
-            )
-        ).usage
+        usage_cost(
+            usage,
+            models.ModelConfig(
+                provider="anthropic",
+                model="m",
+                endpoint="https://api.anthropic.com/v1/messages",
+                allowed_endpoint_hosts=["api.anthropic.com"],
+                input_micro_usd_per_1k=1,
+                output_micro_usd_per_1k=1,
+            ),
+        )
         is None
     )
     with pytest.raises(ValidationError):

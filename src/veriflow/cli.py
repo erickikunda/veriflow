@@ -1942,6 +1942,9 @@ def pr_scan_command(
     llm_discovery_always: Annotated[
         bool, typer.Option(help="Call the model even when no changed hunk has a CWE marker")
     ] = False,
+    verdict_cache: Annotated[
+        bool, typer.Option(help="Reuse decisions for identical evidence; the gate still runs")
+    ] = True,
     unmetered: Annotated[
         bool, typer.Option(help="Bypass every budget check; charges are still recorded")
     ] = True,
@@ -2007,6 +2010,7 @@ def pr_scan_command(
             check_connectivity=check_connectivity,
             triage_concurrency=triage_concurrency,
             joern_heap_mb=joern_heap_mb,
+            verdict_cache=verdict_cache,
         )
         ctx.obj.initialize()
         outcome.update(

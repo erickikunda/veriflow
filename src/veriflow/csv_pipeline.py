@@ -52,6 +52,7 @@ from veriflow.scanning import scan_report, scan_report_markdown
 from veriflow.triage import (
     DEFERRED,
     PendingTriage,
+    cached_reply,
     finish_triage,
     mark_interrupted,
     prepare_triage,
@@ -111,6 +112,8 @@ class PipelineOptions:
     share_cpg: bool = True
     joern_heap_mb: int = 2048
     overlap_scan_triage: bool = False
+    # Reuse a stored decision for identical evidence; the evidence gate still runs on it.
+    verdict_cache: bool = False
 
 
 class ProviderBreaker:
@@ -690,6 +693,7 @@ def triage_candidates(
                 unmetered=options.unmetered,
                 allow_degraded_evidence=options.allow_degraded_evidence,
                 defer=defer,
+                **({"cache": True} if options.verdict_cache else {}),
             ),
         )
 
@@ -765,7 +769,23 @@ def triage_candidates(
                     continue
                 finally:
                     timing["triage_local_seconds"] += time.monotonic() - started
-                if isinstance(prepared, PendingTriage):
+                if isinstance(prepared, PendingTriage) and prepared.cached is not None:
+                    # A verdict-cache hit: gate the stored decision here; nothing is sent.
+                    try:
+                        cached = with_retry(
+                            log,
+                            name,
+                            lambda prepared=prepared: finish_triage(
+                                store, prepared, lambda: cached_reply(prepared), FINISH_LOCK_WAIT
+                            ),
+                            worker=False,
+                        )
+                    except Exception as exc:
+                        failed(fingerprint, exc)
+                        continue
+                    states["cache_hits"] += 1
+                    record(fingerprint, cached, invoked=False)
+                elif isinstance(prepared, PendingTriage):
                     future = pool.submit(send, adapter, prepared.body, retried(fingerprint))
                     in_flight[future] = fingerprint, prepared
                 else:

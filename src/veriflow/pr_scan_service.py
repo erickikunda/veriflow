@@ -246,6 +246,7 @@ class Service:
             check_connectivity=settings.check_connectivity,
             triage_concurrency=settings.triage_concurrency,
             joern_heap_mb=settings.joern_heap_mb,
+            verdict_cache=settings.verdict_cache,
         )
 
     # Lifecycle
@@ -942,6 +943,78 @@ class Service:
         from veriflow.pr_comment import render
 
         return render(self.result(run_id, token), run_id)
+
+    def usage(self, token, start=None, end=None):
+        """Model use of this token's finished scans, by UTC day of finishing.
+
+        A run that reused a finished result made no call, so it counts as reused with no cost.
+        """
+        from datetime import date, timedelta
+
+        try:
+            last = date.fromisoformat(end) if end else datetime.now(UTC).date()
+            first = date.fromisoformat(start) if start else last - timedelta(days=29)
+        except ValueError:
+            raise ApiError(422, "invalid_date", "Dates use YYYY-MM-DD", "from") from None
+        if first > last or (last - first).days > 92:
+            raise ApiError(422, "invalid_range", "The range must be 1-93 days", "from")
+        keys = (
+            "triage_calls",
+            "discovery_calls",
+            "cache_hits",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "charged_micro_usd",
+        )
+        days, unreadable = {}, 0
+        with self.store.transaction() as session:
+            rows = list(
+                session.scalars(
+                    select(PrScanRequest).where(
+                        PrScanRequest.token_id == token["token_id"],
+                        PrScanRequest.finished_at >= first.isoformat(),
+                        PrScanRequest.finished_at < (last + timedelta(days=1)).isoformat(),
+                    )
+                )
+            )
+            rows = [(r.id, r.finished_at[:10], r.reused_from, r.result_sha256) for r in rows]
+        for run_id, day, reused, digest in rows:
+            entry = days.setdefault(
+                day, {"date": day, "runs": 0, "reused_runs": 0} | dict.fromkeys(keys, 0)
+            )
+            entry["runs"] += 1
+            if reused:
+                entry["reused_runs"] += 1
+                continue
+            if digest is None:
+                continue
+            try:
+                raw = (self.root / run_id / "result.json").read_bytes()
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise ValueError
+                llm = json.loads(raw).get("llm") or {}
+            except (OSError, ValueError):
+                unreadable += 1
+                continue
+            for key in keys:
+                value = llm.get(key, 0)
+                entry[key] += value if isinstance(value, int) else 0
+        ordered = [days[key] for key in sorted(days)]
+        totals = {"runs": 0, "reused_runs": 0} | dict.fromkeys(keys, 0)
+        for entry in ordered:
+            for key in totals:
+                totals[key] += entry[key]
+        return {
+            "schema_version": "1",
+            "token_id": token["token_id"],
+            "from": first.isoformat(),
+            "to": last.isoformat(),
+            "days": ordered,
+            "totals": totals,
+            "unreadable_results": unreadable,
+            "scope": "Charges recorded by VeriFlow from provider usage; not a provider invoice",
+        }
 
     # Operator views
 

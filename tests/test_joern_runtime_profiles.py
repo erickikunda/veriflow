@@ -546,7 +546,7 @@ def test_migration_0012_upgrades_a_registry_with_approved_drafts(tmp_path):
         run("INSERT INTO rule_approvals VALUES ('ap','d','g','k','t','{}')")
     store.initialize()
     with sqlite3.connect(store.database) as connection:
-        assert connection.execute("select version_num from alembic_version").fetchone() == ("0014",)
+        assert connection.execute("select version_num from alembic_version").fetchone() == ("0015",)
         assert connection.execute("select draft_id from rule_approvals").fetchall() == [("d",)]
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     store.close()
