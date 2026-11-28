@@ -27,6 +27,7 @@ def main():
             "joern-python",
             "joern-pipeline",
             "joern-pr-scan",
+            "pr-scan-api",
             "joern-flask",
             "joern-flask-advisory",
             "joern-go-http",
@@ -131,6 +132,12 @@ def main():
         profile = args.suite.removeprefix("joern-").replace("-", "_")
         scan = (
             f"/opt/veriflow-venv/bin/python /opt/veriflow/scripts/validate_joern_{profile}.py "
+            "--joern-home /opt/joern-cli --output /work/acceptance"
+        )
+        results_file = "case-results.json"
+    elif args.suite == "pr-scan-api":
+        scan = (
+            "/opt/veriflow-venv/bin/python /opt/veriflow/scripts/validate_pr_scan_api.py "
             "--joern-home /opt/joern-cli --output /work/acceptance"
         )
         results_file = "case-results.json"
@@ -348,6 +355,8 @@ def main():
                     }
                     else 5
                     if args.suite == "joern-pr-scan"
+                    else 6
+                    if args.suite == "pr-scan-api"
                     else 22
                     if args.suite == "joern-csharp"
                     else 9

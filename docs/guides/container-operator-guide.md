@@ -619,6 +619,24 @@ second and third in one batch JVM against the shared CPG; `unsupported-only` (`r
 and ends `no_supported_cwe`. No live model call. This is orchestration acceptance, not a
 qualification of GitHub access or of any profile.
 
+## PR scan API acceptance
+
+```sh
+uv build
+docker build --network=none -f containers/Containerfile.pr-scan-api -t veriflow:pr-scan-api .
+uv run python scripts/validate_container.py work/pr-scan-api-acceptance \
+  --suite pr-scan-api --image veriflow:pr-scan-api
+```
+
+Six cases inside the restricted container (`--network=none`, read-only root, no capabilities).
+The script generates a throw-away CA and starts a fake GitHub Enterprise Server over HTTPS on
+loopback, and starts `veriflow serve` with real Joern and replay triage. For this acceptance
+only, a wrapper sends connections for `github.acceptance.test:443` to the fake server on
+loopback. Cases: `ready`; `scan-with-comment` (one `in_diff` candidate triaged and one marked
+comment posted); `same-head-reused` (rescan reuses the result, one archive download, the
+comment is updated); `unconfigured-host-refused`; `usage`; `loopback-only-network` (the
+container has only `lo`). No live GitHub or model call.
+
 ## Joern Spring replay advisory acceptance
 
 ```sh

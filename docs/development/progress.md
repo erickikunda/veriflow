@@ -1,5 +1,16 @@
 # Implementation progress through Slice 165
 
+## PR scan P10 — Container and operator guide
+
+[PR scan P10](pr-scan-p10.md) adds `containers/Containerfile.pr-scan-api` on the pinned Joern
+base, with a hash-locked `api` extra, a state volume, an unprivileged user and a health check.
+It also adds suite `pr-scan-api` (6 cases) for the restricted container (`--network=none`).
+The suite runs `veriflow serve` with real Joern against a fake GitHub Enterprise Server over
+HTTPS on loopback. A scan posts a comment, and a rescan reuses the result with one archive
+download. On the host, five cases pass; the loopback-only case can pass only in the container.
+The image and the container suite have not run: the Docker daemon was off. The operator guide
+now covers the image, egress, limits, backup, upgrade and tokens. P09 waits for measurements.
+
 ## PR scan P08 — Batched profiles and timings
 
 [PR scan P08](pr-scan-p08.md) first measured real Joern 4.0.625 on the host. For the Java

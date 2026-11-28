@@ -1,0 +1,24 @@
+# PR-scan API image: the qualified Joern base plus the hash-locked api extra and current wheel.
+# Build the base first (containers/Containerfile.joern -> veriflow:joern-linux-poc).
+ARG BASE=veriflow:joern-linux-poc
+FROM ${BASE}
+USER 0
+COPY containers/requirements-api.lock /tmp/requirements-api.lock
+RUN /opt/veriflow-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements-api.lock
+COPY dist/veriflow-0.1.0-py3-none-any.whl /tmp/veriflow-0.1.0-py3-none-any.whl
+RUN /opt/veriflow-venv/bin/pip install --no-index --no-deps --force-reinstall /tmp/veriflow-0.1.0-py3-none-any.whl && \
+    /opt/veriflow-venv/bin/pip check && \
+    mkdir -p /opt/veriflow/scripts /state /config && \
+    chmod 0770 /state && chgrp 0 /state && \
+    sha256sum /tmp/veriflow-0.1.0-py3-none-any.whl /tmp/requirements-api.lock > /opt/veriflow/application-inputs.sha256
+COPY scripts/validate_pr_scan_api.py /opt/veriflow/scripts/
+COPY tests/fixtures/joern-java /opt/veriflow/tests/fixtures/joern-java
+ENV PATH="/opt/veriflow-venv/bin:/opt/jdk/bin:/usr/local/bin:/usr/bin:/bin" \
+    JAVA_HOME=/opt/jdk HOME=/state TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/opt/veriflow-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/v1/health', timeout=3)"]
+WORKDIR /state
+USER 1001:0
+# The state directory holds the database, snapshots and scan output; mount it as a volume.
+ENTRYPOINT ["/opt/veriflow-venv/bin/veriflow", "--state-dir", "/state"]
+CMD ["serve", "--config", "/config/pr-scan.json", "--host", "0.0.0.0", "--port", "8080"]

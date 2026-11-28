@@ -1,7 +1,7 @@
-# PR scan API: operator guide (P08 baseline)
+# PR scan API: operator guide
 
-This guide covers what exists after slice P03: the configuration, API tokens, `veriflow serve`
-and the routes. P10 completes it with the container image and the production limits. The API
+This guide covers the configuration, API tokens, `veriflow serve`, the routes, PR comments,
+GitHub Actions OIDC, the container image and production operation. The API
 returns **candidates and unverified model output, never a security verdict**. Zero candidates
 does not mean that the change is safe.
 
@@ -165,8 +165,94 @@ the repository named in the token**, and only if that repository matches one of 
   `api-token-disable` on it blocks that repository's workflows.
 - Developers follow [the GitHub Action guide](pr-scan-github-action.md).
 
-## 8. What this does not do yet
-- No diff-closure scope, verdict cache or prompt caching (P06–P08).
+## 8. Container image
+
+The image adds the hash-locked `api` extra and the current wheel to the qualified Joern base.
+
+```sh
+uv build
+docker build -f containers/Containerfile.joern -t veriflow:joern-linux-poc .
+docker build --network=none -f containers/Containerfile.pr-scan-api -t veriflow:pr-scan-api .
+```
+
+After a dependency change, refresh the lock with
+`uv export --frozen --extra api --no-dev --no-emit-project --format requirements-txt
+--output-file containers/requirements-api.lock`.
+
+Run it with a state volume, a read-only configuration and secrets as files:
+
+```sh
+docker run -d --name veriflow-pr-scan \
+  --user 1001:0 --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 8g --cpus 4 --pids-limit 512 \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+  -v veriflow-state:/state \
+  -v /etc/veriflow:/config:ro \
+  -v /run/secrets/veriflow:/run/secrets/veriflow:ro \
+  -p 127.0.0.1:8080:8080 \
+  veriflow:pr-scan-api
+```
+
+- `/config/pr-scan.json` names `token_file: /run/secrets/veriflow/<host>-pat` for each host
+  and the model configs under `/config`. The model API key comes from the environment variable
+  that the model config names (`--env-file` or your orchestrator's secret injection).
+- The entrypoint is `veriflow --state-dir /state`; the default command is
+  `serve --config /config/pr-scan.json --host 0.0.0.0 --port 8080`. The server migrates the
+  schema at start.
+- The image has a `HEALTHCHECK` on `/v1/health`. Use `/v1/ready` for readiness: it answers
+  `503` while the worker is down or a host's PAT is missing.
+
+## 9. Network
+
+The container needs outbound HTTPS to:
+
+- each configured host's API base and archive hosts (section 2), and
+- each model endpoint in the model configs.
+
+Allow nothing else. Joern runs inside the same container and needs no network; the container
+acceptance runs with `--network=none`. Set a host's `proxy` (and `ca_bundle` for an inspecting
+proxy) when egress goes through a proxy; environment proxy variables are ignored. Put a TLS
+reverse proxy in front of port 8080, bound the request body there (the API refuses a declared
+body over 64 KiB, but not a chunked one), and give GitHub-hosted runners only that endpoint.
+
+## 10. Production limits and sizing
+
+| Setting | Default | Notes |
+|---|---|---|
+| `service.budget_micro_usd` | required | Per scan; triage and discovery share it |
+| `service.max_requests` | 200 | Model calls per scan; verdict-cache hits do not count |
+| `service.max_queue_depth` | 100 | `503 queue_full` above it |
+| `service.max_wait_seconds` | 60 | Upper bound for `wait_seconds` |
+| `service.triage_concurrency` | 4 | Provider calls in flight per scan |
+| `service.joern_heap_mb` | 2048 | Per Joern JVM; the JVMs of a scan run one at a time |
+| `service.query_timeout_seconds` | 600 | Per profile; a batch gets profiles × this, at most 3600 |
+| `limits.max_changed_files` | 3000 | GitHub lists at most 3000 |
+| `limits.max_archive_bytes` | 256 MiB | Head tarball |
+| `limits.max_source_bytes` | 512 MiB | Admitted source after omissions |
+| Token `rate_limit_per_minute` | 60 | In process memory; a restart resets it |
+
+One worker runs one scan at a time. Give the container memory for the Joern heap plus about
+2 GiB, and plan disk for snapshots, CPGs and scan output in `/state`; nothing is deleted
+automatically yet.
+
+## 11. Operation
+
+- **Backup:** stop the container, then copy the `/state` volume. The database is SQLite in WAL
+  mode; copy `veriflow.db`, `veriflow.db-wal` and the rest of the directory together.
+- **Upgrade:** build the new image and start it on the same volume; migrations run at start.
+  Scans left `running` resume in place.
+- **Tokens:** `docker exec veriflow-pr-scan veriflow --state-dir /state api-token-create …`,
+  `api-token-list` and `api-token-disable`. Disabling an `oidc …` principal blocks that
+  repository's workflows.
+- **Acceptance:** `uv run python scripts/validate_container.py work/pr-scan-api-acceptance
+  --suite pr-scan-api --image veriflow:pr-scan-api` (see the container operator guide).
+
+## 12. Known limits
+
 - `/v1/ready` checks that each PAT is present and well formed; it does not ask GitHub.
 - A request body without `Content-Length` (chunked) is not bounded by the API; bound it at the
   reverse proxy.
+- One worker; the scan scope is the full head snapshot of the changed languages (no diff
+  closure yet).
+- The rate limit and the OIDC key cache live in process memory.
+- No automatic clean-up of `/state`.

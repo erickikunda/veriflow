@@ -690,6 +690,12 @@ Start each item only when the P08 measurement shows that it is worth the work:
 **Acceptance.** Container acceptance on fixture pull requests in a restricted network, with
 only the configured GitHub hosts allowed for acquisition.
 
+As built: `containers/Containerfile.pr-scan-api` on the Joern base with
+`containers/requirements-api.lock`; suite `pr-scan-api` (6 cases) runs with `--network=none`
+against a fake GitHub Enterprise Server over HTTPS on loopback. In that container nothing but
+loopback exists, which is stricter than "only the GitHub hosts". The operator guide covers the
+image, network egress, limits, backup, upgrade and tokens.
+
 ## 12. Decisions for the operator
 
 These change the design. The plan uses the recommended value until the operator decides.
