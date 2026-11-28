@@ -1,5 +1,18 @@
 # Implementation progress through Slice 165
 
+## Fleet F04 — Artifact transfer and authoritative publication
+
+[Fleet F04](fleet-f04.md) adds attempt-scoped immutable object storage: a filesystem store
+(development only) and a create-only, generation-pinned GCS store. Uploads are hashed while they
+stream and limited in size; an identical retry returns the stored object. Publication re-reads
+every manifest file outside a transaction and checks its length and SHA-256. It then commits the
+artifacts, result, coverage and a result projection together; object keys are recomputed from
+the locked attempt, never taken from the worker. Migration `f0004` adds `artifacts`,
+`result_projections` and `input_grants`. Inputs are read through short grants that a live claim
+names; downloads are tenant-scoped, source needs source access, and every download is a
+sandboxed attachment. A dry-run orphan report deletes only when enabled. 59 new tests (14 on
+real PostgreSQL) cover the plan's failure list. The live GCS test did not run: no test bucket.
+
 ## PR scan P10 — Container and operator guide
 
 [PR scan P10](pr-scan-p10.md) adds `containers/Containerfile.pr-scan-api` on the pinned Joern

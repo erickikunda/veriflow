@@ -29,7 +29,7 @@ from veriflow.domain import VeriFlowError
 
 SCHEMA = "fleet"
 VERSION_TABLE = "fleet_alembic_version"
-HEAD = "f0003"
+HEAD = "f0004"
 ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 metadata = MetaData(schema=SCHEMA)
 Json = JSONB()
@@ -583,6 +583,82 @@ Table(
     CheckConstraint("mode IN ('normal', 'suspended', 'draining')", name="ck_dispatch_mode"),
     CheckConstraint("(scope = 'tenant') = (tenant_id IS NOT NULL)", name="ck_dispatch_tenant"),
     CheckConstraint("version >= 1", name="ck_dispatch_version"),
+)
+
+
+# f0004: verified artifacts, publication projections and input grants.
+
+Table(
+    "artifacts",
+    metadata,
+    ident("artifact_id", primary_key=True),
+    tenant(),
+    ident("scan_id"),
+    ident("job_id"),
+    ident("attempt_id"),
+    ident("result_id"),
+    Column("path", String(255), nullable=False),
+    Column("object_key", String(512), nullable=False),
+    ident("object_version"),
+    digest("sha256"),
+    Column("length", BigInteger, nullable=False),
+    ident("media_type", 40),
+    ident("access", 8),
+    ts("created_at", now=True),
+    fk(["tenant_id", "result_id"], "results", ["tenant_id", "result_id"], "fk_artifacts_result"),
+    fk(["tenant_id", "scan_id"], "scans", ["tenant_id", "scan_id"], "fk_artifacts_scan"),
+    fk(
+        ["tenant_id", "attempt_id"],
+        "attempts",
+        ["tenant_id", "attempt_id"],
+        "fk_artifacts_attempt",
+    ),
+    UniqueConstraint("tenant_id", "artifact_id", name="uq_artifacts_tenant"),
+    UniqueConstraint("result_id", "path", name="uq_artifacts_path"),
+    UniqueConstraint("object_key", name="uq_artifacts_object"),
+    CheckConstraint("access IN ('report', 'source', 'log')", name="ck_artifacts_access"),
+    CheckConstraint("length >= 0", name="ck_artifacts_length"),
+    Index("ix_artifacts_scan", "tenant_id", "scan_id"),
+    Index("ix_artifacts_attempt", "attempt_id"),
+)
+
+Table(
+    "result_projections",
+    metadata,
+    ident("result_id", primary_key=True),
+    tenant(),
+    ident("scan_id"),
+    ident("job_id"),
+    ident("stage", 32),
+    Column("expected_profiles", Integer, nullable=False),
+    Column("coverage", Json, nullable=False),
+    Column("files", Json, nullable=False),
+    Column("total_bytes", BigInteger, nullable=False),
+    ts("published_at"),
+    fk(["tenant_id", "result_id"], "results", ["tenant_id", "result_id"], "fk_projection_result"),
+    fk(["tenant_id", "scan_id"], "scans", ["tenant_id", "scan_id"], "fk_projection_scan"),
+    CheckConstraint("expected_profiles >= 0 AND total_bytes >= 0", name="ck_projection_counts"),
+    Index("ix_projection_scan", "tenant_id", "scan_id"),
+)
+
+Table(
+    "input_grants",
+    metadata,
+    ident("grant_id", primary_key=True),
+    tenant(),
+    ident("attempt_id"),
+    ident("artifact_id"),
+    ts("created_at", now=True),
+    ts("expires_at"),
+    fk(["tenant_id", "attempt_id"], "attempts", ["tenant_id", "attempt_id"], "fk_grants_attempt"),
+    fk(
+        ["tenant_id", "artifact_id"],
+        "artifacts",
+        ["tenant_id", "artifact_id"],
+        "fk_grants_artifact",
+    ),
+    CheckConstraint("expires_at > created_at", name="ck_grants_expiry"),
+    Index("ix_grants_expires", "expires_at"),
 )
 
 

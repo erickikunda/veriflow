@@ -628,6 +628,13 @@ and download names. Define serving rules that prevent report HTML executing in t
 Run an actual adapter test against an authorized test bucket before cloud qualification;
 mock tests alone are insufficient. Local tests need no cloud credentials.
 
+**As built (F04, [record](../development/fleet-f04.md)):** `ArtifactTransfer.put` takes an
+attempt scope (tenant, scan and authority from the claim), because the key needs them.
+`QueueService.complete` requires one verified object for each manifest file. The filesystem
+backend gets a `directory`; orphan deletion needs `orphan_cleanup: delete`. Input grants use
+`service_stream` only; signed URLs are not built. The live GCS adapter test is still open: it
+needs an authorized test bucket.
+
 ### F05 — Private repository runner and local fleet loop
 
 **Work:** Extract a reusable single-repository entrypoint from `csv_pipeline.py` without

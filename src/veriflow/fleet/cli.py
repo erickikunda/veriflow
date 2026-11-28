@@ -58,3 +58,59 @@ def db_status_command(config: ConfigOption):
             bind.dispose()
 
     perform(operation)
+
+
+def runtime_store(loaded):
+    from veriflow.fleet import artifacts, persistence
+
+    bind = persistence.engine(persistence.database_url(loaded.database_url_env), loaded.database)
+    return bind, artifacts.open_store(loaded.artifact_backend)
+
+
+@fleet_app.command("artifacts-orphans")
+def artifacts_orphans_command(
+    config: ConfigOption,
+    limit: Annotated[int, typer.Option(help="Objects to classify in this page")] = 1000,
+    after: Annotated[str | None, typer.Option(help="next_after from the previous page")] = None,
+    apply: Annotated[
+        bool, typer.Option(help="Delete orphans; needs orphan_cleanup set to delete")
+    ] = False,
+):
+    """Report unreferenced objects of finished attempts; a dry run unless --apply."""
+    from veriflow.cli import perform
+    from veriflow.fleet import config as fleet_config
+    from veriflow.fleet import publication
+
+    def operation():
+        loaded = fleet_config.load(config)
+        bind, store = runtime_store(loaded)
+        try:
+            return publication.orphan_report(
+                bind, store, loaded.artifact_backend, limit=limit, after=after, apply=apply
+            )
+        finally:
+            bind.dispose()
+
+    perform(operation)
+
+
+@fleet_app.command("artifacts-check")
+def artifacts_check_command(
+    config: ConfigOption,
+    limit: Annotated[int, typer.Option(help="Accepted artifacts to check in this page")] = 1000,
+    after: Annotated[str | None, typer.Option(help="next_after from the previous page")] = None,
+):
+    """Find accepted artifacts whose pinned object is missing or replaced; repairs nothing."""
+    from veriflow.cli import perform
+    from veriflow.fleet import config as fleet_config
+    from veriflow.fleet import publication
+
+    def operation():
+        loaded = fleet_config.load(config)
+        bind, store = runtime_store(loaded)
+        try:
+            return publication.accepted_report(bind, store, limit=limit, after=after)
+        finally:
+            bind.dispose()
+
+    perform(operation)

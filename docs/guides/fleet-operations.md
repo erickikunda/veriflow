@@ -79,14 +79,60 @@ Dispatch can be set to `suspended` or `draining` for the whole fleet or one tena
 claims; running work continues until it finishes or its lease expires. Every change is versioned
 and audited. The admin route arrives in F13; the service method exists now.
 
+## Artifact store
+
+`artifact_backend` in the fleet configuration names one object store:
+
+- `{"kind": "gcs", "bucket": "...", "prefix": "..."}` — production. The service account needs
+  object create, get and list on the bucket, and delete only when orphan deletion is enabled.
+  Every write is create-only (`if_generation_match=0`); every read names the object generation
+  that was accepted.
+- `{"kind": "filesystem", "directory": "...", "prefix": "..."}` — development and tests only;
+  the production profile refuses it. Objects are read-only files published by a hard link.
+
+Workers write only under their own attempt prefix:
+`<prefix>/tenants/<tenant>/scans/<scan>/jobs/<job>/attempts/<attempt>/g<generation>/<path>`.
+An upload is hashed while it streams and refused above its byte limit. A retry with the same
+bytes returns the stored object; other bytes at the same key are refused. Publication re-reads
+every manifest file, checks its length and SHA-256, and pins its version. The database then
+records the artifacts, the result, its coverage and a result projection in one transaction. An
+object-store ETag or CRC32C is never used as the SHA-256.
+
+A source archive needs `artifact.source.read` as well as `fleet.read`; reports and logs need
+`fleet.read`. Every download is an attachment with `nosniff`, a `sandbox` content security
+policy and `no-store`, so report HTML never runs in the UI origin. A worker reads its input only
+through a short-lived grant (at most 300 s and never past its lease) for an artifact that its
+live claim names.
+
+### Orphans and integrity
+
+A stale worker's uploads, and uploads of attempts that failed, are never referenced. Report
+them with the runtime role:
+
+```bash
+veriflow fleet artifacts-orphans --config fleet.json            # dry run, one page
+veriflow fleet artifacts-orphans --config fleet.json --after KEY # next page
+```
+
+An object is an orphan only when its attempt is finished, nothing references it, and it is
+older than `orphan_grace_seconds` (default 86,400; at least 3,600). Objects of unknown attempts
+and unrecognized keys are reported and never deleted; after a database restore they can belong
+to work that the restored database does not know. Deletion needs `"orphan_cleanup": "delete"`
+in the configuration and `--apply`, and it names the exact object version.
+
+`veriflow fleet artifacts-check --config fleet.json` lists accepted artifacts whose pinned
+object is missing or replaced. It repairs nothing. Run it after a restore or a storage
+incident; a replaced object is never served, because reads name the accepted version and the
+stream checks the SHA-256 before the last chunk.
+
 ## Backup
 
 - Use the platform's continuous backup (base backup plus WAL archiving, point-in-time
   recovery) for the fleet database. For a small or test deployment, `pg_dump --format=custom`
   of the whole database is a consistent snapshot.
 - Back up the database and the artifact store together in time. A database restored to a point
-  after an artifact deletion would reference missing bytes. F11 adds the integrity check that
-  reports such references as failures.
+  after an artifact deletion would reference missing bytes; `veriflow fleet artifacts-check`
+  reports such references. F11 adds the restore procedure around it.
 - Record the schema revision with each backup (`veriflow fleet db-status`).
 
 ## Rollback is forward repair

@@ -1,5 +1,6 @@
 """Backend boundaries for job storage, artifact transfer and isolated execution; no adapters."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, Protocol
 
@@ -55,16 +56,14 @@ class ArtifactTransfer(Protocol):
     """Attempt-scoped staging; verification by SHA-256 before the service accepts a manifest.
 
     Workers write only under their attempt prefix and never overwrite an accepted object.
-    An object-store ETag is not a SHA-256.
+    An object-store ETag is not a SHA-256. The scope is an artifacts.AttemptScope.
     """
 
-    def put(
-        self, authority: Authority, path: str, data: BinaryIO, max_bytes: int
-    ) -> StagedObject: ...
+    def put(self, scope, path: str, data: BinaryIO, max_bytes: int) -> StagedObject: ...
 
     def verify(self, staged: StagedObject) -> bool: ...
 
-    def open(self, key: str, version: str) -> BinaryIO: ...
+    def open(self, key: str, version: str, sha256: str, length: int) -> Iterator[bytes]: ...
 
 
 @dataclass(frozen=True)

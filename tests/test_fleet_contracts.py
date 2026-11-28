@@ -98,6 +98,11 @@ def test_example_config_loads(tmp_path):
         (["bindings", 1, "capabilities"], ["fleet.read", "worker.claim"]),
         (["bindings", 0, "capabilities"], ["fleet.everything"]),
         (["artifact_backend"], {"kind": "gcs", "prefix": ""}),
+        (["artifact_backend"], {"kind": "filesystem", "prefix": ""}),
+        (["artifact_backend"], {"kind": "gcs", "bucket": "b-test", "directory": "x"}),
+        (["artifact_backend", "prefix"], "a/../b"),
+        (["artifact_backend", "orphan_grace_seconds"], 60),
+        (["artifact_backend", "orphan_cleanup"], "always"),
     ],
 )
 def test_config_rejects_unsafe_or_unbounded_values(tmp_path, path, value):

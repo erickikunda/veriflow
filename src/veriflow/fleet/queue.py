@@ -171,9 +171,10 @@ CANDIDATES = text(
 class QueueService:
     """Every caller uses these methods; HTTP handlers and workers own no transitions."""
 
-    def __init__(self, bind, settings, clock=None):
+    def __init__(self, bind, settings, clock=None, artifact_root=""):
         self.bind, self.settings = bind, settings
         self.clock = clock or DatabaseClock()
+        self.artifact_root = artifact_root
 
     def _run(self, operation, message):
         return safe(operation, message)
@@ -473,8 +474,12 @@ class QueueService:
 
     # Completion
 
-    def complete(self, authority, manifest):
-        """Publish one result per job and epoch; a retried identical request returns it again."""
+    def complete(self, authority, manifest, artifacts):
+        """Publish one result per job and epoch; a retried identical request returns it again.
+
+        artifacts are the objects the publisher verified outside this transaction, one for
+        each manifest file. Their keys must be this attempt's own keys; nothing else is trusted.
+        """
         manifest = (
             manifest
             if isinstance(manifest, ResultManifest)
@@ -514,6 +519,7 @@ class QueueService:
                 ):
                     raise lost_authority()
                 self._check_manifest(scan, job, attempt, manifest)
+                objects = self._check_objects(scan, job, attempt, manifest, artifacts)
                 result_id = new_id("res")
                 connection.execute(
                     text(
@@ -548,6 +554,8 @@ class QueueService:
                             "c": item.reason_code,
                         },
                     )
+                self._publish_objects(connection, scan, job, attempt, result_id, manifest, objects)
+                self._project(connection, scan, job, result_id, manifest, now)
                 connection.execute(
                     text("UPDATE fleet.attempts SET finished_at = :now WHERE attempt_id = :a"),
                     {"now": now, "a": attempt.attempt_id},
@@ -567,6 +575,33 @@ class QueueService:
                 )
 
         return self._run(run, "Completion failed")
+
+    def may_publish(self, authority):
+        """A read-only check before object verification: a live lease or this attempt's result.
+
+        It saves a stale worker's object reads; complete() decides again under row locks.
+        """
+
+        def run():
+            with self.bind.connect() as connection:
+                attempt = connection.execute(
+                    text("SELECT * FROM fleet.attempts WHERE attempt_id = :a"),
+                    {"a": authority.attempt_id},
+                ).first()
+                accepted = connection.execute(
+                    text(
+                        "SELECT 1 FROM fleet.results WHERE job_id = :j AND execution_epoch = :e "
+                        "AND attempt_id = :a"
+                    ),
+                    {
+                        "j": authority.job_id,
+                        "e": authority.execution_epoch,
+                        "a": authority.attempt_id,
+                    },
+                ).first()
+                return accepted is not None or holds(attempt, authority, self.clock.now(connection))
+
+        return self._run(run, "Publication check failed")
 
     def _check_manifest(self, scan, job, attempt, manifest):
         """The manifest must describe this assignment; worker-supplied scope is never trusted."""
@@ -601,6 +636,94 @@ class QueueService:
         ) != {k: v for k, v in scan.input_identity.items() if v is not None}:
             raise rejected("manifest_mismatch", 422, "Manifest input differs from the scan input")
 
+    def _check_objects(self, scan, job, attempt, manifest, artifacts):
+        """One verified object for each manifest file, at this attempt's own key."""
+        from veriflow.fleet.artifacts import attempt_key
+
+        by_path = {}
+        for item in artifacts or ():
+            if item.path in by_path:
+                raise rejected("artifact_invalid", 422, "An artifact is listed twice")
+            by_path[item.path] = item
+        if set(by_path) != {f.path for f in manifest.files}:
+            raise rejected("artifact_missing", 422, "Every manifest file needs a verified object")
+        for item in manifest.files:
+            found = by_path[item.path]
+            expected = attempt_key(
+                self.artifact_root,
+                scan.tenant_id,
+                scan.scan_id,
+                job.job_id,
+                attempt.attempt_id,
+                attempt.generation,
+                item.path,
+            )
+            if (found.object_key, found.sha256, found.length) != (
+                expected,
+                item.sha256,
+                item.length,
+            ):
+                raise rejected(
+                    "artifact_invalid", 422, "A verified object does not match its manifest file"
+                )
+        return by_path
+
+    def _publish_objects(self, connection, scan, job, attempt, result_id, manifest, objects):
+        from veriflow.fleet.artifacts import artifact_id
+
+        for item in manifest.files:
+            connection.execute(
+                text(
+                    "INSERT INTO fleet.artifacts (artifact_id, tenant_id, scan_id, job_id, "
+                    "attempt_id, result_id, path, object_key, object_version, sha256, length, "
+                    "media_type, access) VALUES (:id, :t, :s, :j, :a, :r, :p, :k, :v, :d, :n, "
+                    ":m, :x)"
+                ),
+                {
+                    "id": artifact_id(result_id, item.path),
+                    "t": scan.tenant_id,
+                    "s": scan.scan_id,
+                    "j": job.job_id,
+                    "a": attempt.attempt_id,
+                    "r": result_id,
+                    "p": item.path,
+                    "k": objects[item.path].object_key,
+                    "v": objects[item.path].version,
+                    "d": item.sha256,
+                    "n": item.length,
+                    "m": item.media_type,
+                    "x": item.access,
+                },
+            )
+
+    def _project(self, connection, scan, job, result_id, manifest, now):
+        """The report and coverage summary that list views read, in the same transaction."""
+        coverage = {outcome: 0 for outcome in ("completed", "failed", "skipped", "unsupported")}
+        for item in manifest.coverage:
+            coverage[item.outcome.value] += 1
+        files = {access: 0 for access in ("report", "source", "log")}
+        for item in manifest.files:
+            files[item.access] += 1
+        connection.execute(
+            text(
+                "INSERT INTO fleet.result_projections (result_id, tenant_id, scan_id, job_id, "
+                "stage, expected_profiles, coverage, files, total_bytes, published_at) VALUES "
+                "(:r, :t, :s, :j, :stage, :e, CAST(:c AS jsonb), CAST(:f AS jsonb), :b, :now)"
+            ),
+            {
+                "r": result_id,
+                "t": scan.tenant_id,
+                "s": scan.scan_id,
+                "j": job.job_id,
+                "stage": job.stage,
+                "e": len(manifest.expected_profiles),
+                "c": jsonb(coverage),
+                "f": jsonb(files),
+                "b": sum(item.length for item in manifest.files),
+                "now": now,
+            },
+        )
+
     def _after_acquire(self, connection, scan, job, result_id, manifest, now):
         """Pin the captured input and create the scan job in the same transaction."""
         archives = [
@@ -612,11 +735,12 @@ class QueueService:
                 "manifest_mismatch", 422, "Acquisition needs one source archive and receipt.json"
             )
 
+        from veriflow.fleet.artifacts import artifact_id
+
         def reference(item):
-            # Provisional artifact identity; F04 registers verified objects under these IDs.
+            # The verified object registered in this transaction under the same ID.
             return {
-                "artifact_id": "art-"
-                + hashlib.sha256(f"{result_id}:{item.path}".encode()).hexdigest()[:40],
+                "artifact_id": artifact_id(result_id, item.path),
                 "sha256": item.sha256,
                 "length": item.length,
                 "media_type": item.media_type,

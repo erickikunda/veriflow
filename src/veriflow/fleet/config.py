@@ -12,6 +12,7 @@ from veriflow.domain import VeriFlowError
 from veriflow.fleet.contracts import Capability, OpaqueId, Sha256, Strict, digest
 
 MAX_CONFIG_BYTES = 256 * 1024
+SAFE_PATH = r"^[A-Za-z0-9._/-]+$"
 # Configuration names references to secrets; it never holds a secret value.
 SECRET_KEY = re.compile(
     r"(^|_)(api_?key|secret|password|passwd|private_?key|access_?token|refresh_?token|"
@@ -126,12 +127,21 @@ class Binding(Strict):
 class ArtifactBackend(Strict):
     kind: Literal["gcs", "filesystem"]
     bucket: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")] | None = None
+    # Filesystem only (development and tests): the directory that holds the objects.
+    directory: Annotated[str, Field(min_length=1, max_length=1024, pattern=SAFE_PATH)] | None = None
     prefix: Annotated[str, Field(pattern=r"^[A-Za-z0-9._/-]{0,200}$")] = ""
+    # Orphan cleanup reports first; deletion needs an explicit operator setting.
+    orphan_cleanup: Literal["report_only", "delete"] = "report_only"
+    orphan_grace_seconds: int = Field(default=86_400, ge=3600, le=30 * 86_400)
 
     @model_validator(mode="after")
-    def gcs_has_bucket(self):
+    def backend_location(self):
         if (self.kind == "gcs") != (self.bucket is not None):
             raise ValueError("a bucket is set exactly for the gcs backend")
+        if (self.kind == "filesystem") != (self.directory is not None):
+            raise ValueError("a directory is set exactly for the filesystem backend")
+        if any(part in {".", ".."} for part in self.prefix.split("/")):
+            raise ValueError("prefix must not traverse")
         return self
 
 

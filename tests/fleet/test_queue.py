@@ -9,8 +9,10 @@ import pytest
 from sqlalchemy import text
 
 from veriflow.fleet import persistence
+from veriflow.fleet.artifacts import attempt_key
 from veriflow.fleet.config import QueueSettings
 from veriflow.fleet.interfaces import Authority
+from veriflow.fleet.publication import VerifiedObject
 from veriflow.fleet.queue import DatabaseClock, QueueService
 from veriflow.fleet.schemas import ContractRejected
 
@@ -195,6 +197,30 @@ def manifest(claim, stage=None, **changes):
     return document | changes
 
 
+def complete(service, claim, document):
+    """Publish as the publisher does, with each file treated as a verified object."""
+    files = document["files"] if isinstance(document, dict) else document.files
+    objects = [
+        VerifiedObject(
+            path=item["path"],
+            object_key=attempt_key(
+                "",
+                claim.job.tenant_id,
+                claim.job.scan_id,
+                claim.job.job_id,
+                claim.attempt.attempt_id,
+                claim.attempt.generation,
+                item["path"],
+            ),
+            version="1",
+            sha256=item["sha256"],
+            length=item["length"],
+        )
+        for item in files
+    ]
+    return service.complete(authority(claim), document, objects)
+
+
 def rejects(code, operation):
     with pytest.raises(ContractRejected) as caught:
         operation()
@@ -312,11 +338,11 @@ def test_reclaim_after_expiry_fences_the_stale_worker(fleet):
     assert (new.attempt.generation, new.attempt.attempt_number) == (2, 2)
     for operation in (
         lambda: service.heartbeat(authority(old)),
-        lambda: service.complete(authority(old), manifest(old)),
+        lambda: complete(service, old, manifest(old)),
         lambda: service.fail(authority(old), "tool_failed", "x"),
     ):
         rejects("lost_authority", operation)
-    accepted = service.complete(authority(new), manifest(new))
+    accepted = complete(service, new, manifest(new))
     assert accepted.already_accepted is False
     failure = fleet.query(
         "SELECT failure_category FROM fleet.attempts WHERE attempt_id = :a",
@@ -333,9 +359,9 @@ def test_acquisition_completion_creates_one_scan_job(fleet):
     scan_id, _ = fleet.scan()
     claim = service.claim("worker-1", [], ["standard"])
     document = manifest(claim)
-    first = service.complete(authority(claim), document)
+    first = complete(service, claim, document)
     # A retried request after a lost response returns the accepted result, nothing more.
-    again = service.complete(authority(claim), document)
+    again = complete(service, claim, document)
     assert again == first.model_copy(update={"already_accepted": True})
     jobs = fleet.query(
         "SELECT stage, state, input FROM fleet.jobs WHERE scan_id = :s ORDER BY created_at",
@@ -350,16 +376,16 @@ def test_acquisition_completion_creates_one_scan_job(fleet):
     assert fleet.scan_row(scan_id).input_identity["sha256"] == ARCHIVE_SHA
     scanned = service.claim("worker-2", [], ["standard"])
     assert scanned.input.kind == "scan"
-    assert service.complete(authority(scanned), manifest(scanned)).already_accepted is False
+    assert complete(service, scanned, manifest(scanned)).already_accepted is False
 
 
 def test_a_different_manifest_cannot_replace_an_accepted_result(fleet):
     service = fleet.service()
     fleet.scan()
     claim = service.claim("worker-1", [], ["standard"])
-    service.complete(authority(claim), manifest(claim))
+    complete(service, claim, manifest(claim))
     changed = manifest(claim, tool_identity="9" * 64)
-    rejects("result_already_accepted", lambda: service.complete(authority(claim), changed))
+    rejects("result_already_accepted", lambda: complete(service, claim, changed))
 
 
 @pytest.mark.parametrize(
@@ -376,9 +402,7 @@ def test_completion_checks_the_manifest_against_the_assignment(fleet, change):
     service = fleet.service()
     _, job_id = fleet.scan()
     claim = service.claim("worker-1", [], ["standard"])
-    rejects(
-        "manifest_mismatch", lambda: service.complete(authority(claim), manifest(claim, **change))
-    )
+    rejects("manifest_mismatch", lambda: complete(service, claim, manifest(claim, **change)))
     assert fleet.job(job_id).state == "running"
     assert fleet.query("SELECT count(*) FROM fleet.results")[0][0] == 0
 
@@ -386,12 +410,12 @@ def test_completion_checks_the_manifest_against_the_assignment(fleet, change):
 def test_scan_input_must_match_the_captured_input(fleet):
     service = fleet.service()
     fleet.scan()
-    service.complete(authority(c := service.claim("w", [], ["standard"])), manifest(c))
+    complete(service, c := service.claim("w", [], ["standard"]), manifest(c))
     scanned = service.claim("w", [], ["standard"])
     other = {"kind": "git", "sha256": "9" * 64, "revision": "b" * 40}
     rejects(
         "manifest_mismatch",
-        lambda: service.complete(authority(scanned), manifest(scanned, input=other)),
+        lambda: complete(service, scanned, manifest(scanned, input=other)),
     )
 
 
@@ -461,7 +485,7 @@ def test_pause_lets_running_work_finish(fleet):
     claim = service.claim("worker-1", [], ["standard"])
     act(fleet, scan_id, "pause")
     assert service.heartbeat(authority(claim)).cancel_requested is False
-    assert service.complete(authority(claim), manifest(claim)).already_accepted is False
+    assert complete(service, claim, manifest(claim)).already_accepted is False
 
 
 def test_pause_and_claim_serialize(fleet):
@@ -497,7 +521,7 @@ def test_cancel_revokes_publication_and_reports_stopping(fleet):
     receipt = act(fleet, scan_id, "cancel")
     assert receipt["stopping"] is True and receipt["affected_job_ids"] == [job_id]
     assert service.heartbeat(authority(claim)).cancel_requested is True
-    rejects("lost_authority", lambda: service.complete(authority(claim), manifest(claim)))
+    rejects("lost_authority", lambda: complete(service, claim, manifest(claim)))
     service.fail(authority(claim), "cancelled", "cancelled")
     assert fleet.job(job_id).state == "cancelled"
     open_attempts = fleet.query("SELECT count(*) FROM fleet.attempts WHERE finished_at IS NULL")
@@ -511,7 +535,7 @@ def test_cancel_and_completion_serialize(fleet):
         claim = service.claim("worker-1", [], ["standard"])
         version = fleet.scan_row(scan_id).control_version
         done, cancelled = together(
-            lambda c=claim: service.complete(authority(c), manifest(c)),
+            lambda c=claim: complete(service, c, manifest(c)),
             lambda s=scan_id, v=version: act(fleet, s, "cancel", version=v),
         )
         results = fleet.query("SELECT count(*) FROM fleet.results WHERE job_id = :j", j=job_id)
@@ -545,10 +569,10 @@ def test_resume_after_cancel_creates_a_new_epoch(fleet):
     assert receipt["execution_epoch"] == 2 and len(receipt["affected_job_ids"]) == 1
     # The old attempt is fenced: its epoch is gone.
     assert service.heartbeat(authority(old)).cancel_requested is True
-    rejects("lost_authority", lambda: service.complete(authority(old), manifest(old)))
+    rejects("lost_authority", lambda: complete(service, old, manifest(old)))
     new = service.claim("worker-2", [], ["standard"])
     assert new.job.execution_epoch == 2 and new.job.job_id != job_id
-    assert service.complete(authority(new), manifest(new)).already_accepted is False
+    assert complete(service, new, manifest(new)).already_accepted is False
 
 
 def test_retry_needs_an_allowance_and_respects_the_ceiling(fleet):
@@ -756,7 +780,7 @@ def test_every_transition_writes_ordered_events(fleet):
     service = fleet.service()
     scan_id, job_id = fleet.scan()
     claim = service.claim("w", [], ["standard"])
-    service.complete(authority(claim), manifest(claim))
+    complete(service, claim, manifest(claim))
     events = fleet.query(
         "SELECT aggregate, transition, sequence FROM fleet.events WHERE aggregate_id IN (:s, :j) "
         "ORDER BY cursor",

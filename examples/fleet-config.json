@@ -4,7 +4,7 @@
   "deployment_profile": "development",
   "development_credentials": true,
   "database_url_env": "VERIFLOW_FLEET_DATABASE_URL",
-  "artifact_backend": {"kind": "filesystem", "prefix": "fleet-artifacts"},
+  "artifact_backend": {"kind": "filesystem", "directory": "work/fleet-artifacts", "prefix": "fleet-artifacts"},
   "tenants": ["tenant-a00", "tenant-b00"],
   "bindings": [
     {"principal": "viewer-a", "tenant_id": "tenant-a00", "capabilities": ["fleet.read"], "repositories": null},
