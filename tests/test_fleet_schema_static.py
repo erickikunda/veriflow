@@ -27,7 +27,7 @@ def test_history_is_linear_and_head_matches_the_release():
     directory = scripts()
     assert directory.get_heads() == [persistence.HEAD]
     chain = [script.revision for script in directory.walk_revisions()]
-    assert chain == ["f0004", "f0003", "f0002", "f0001"]
+    assert chain == ["f0005", "f0004", "f0003", "f0002", "f0001"]
     assert directory.get_revision("f0001").down_revision is None
 
 

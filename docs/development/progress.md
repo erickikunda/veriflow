@@ -1,5 +1,19 @@
 # Implementation progress through Slice 165
 
+## Fleet F05 — Private repository runner and local fleet loop
+
+[Fleet F05](fleet-f05.md) adds the fleet runner and worker. The runner reads a request in a
+private workspace. It runs the existing CSV pipeline for one repository with a private SQLite
+state and writes an outcome for every pinned profile and the report files. It has no database,
+store or credentials. The worker claims a job and reads its input through grants. It renews the
+lease on its own thread and stops the runner on a lost lease, cancel, deadline or drain. It
+sends progress from the pipeline's step events and uploads safe log chunks, then publishes
+through F04. Migration `f0005` adds milestones and heartbeat time. On one host, two
+`veriflow fleet worker` processes with real Joern and PostgreSQL scanned the Java vulnerable and
+fixed fixtures (1 and 0 candidates). One worker was SIGKILLed during a scan, and the other
+finished it as generation 2. The local backend is development-only; no attempt has run in a
+container.
+
 ## Fleet F04 — Artifact transfer and authoritative publication
 
 [Fleet F04](fleet-f04.md) adds attempt-scoped immutable object storage: a filesystem store

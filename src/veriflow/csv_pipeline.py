@@ -114,6 +114,10 @@ class PipelineOptions:
     overlap_scan_triage: bool = False
     # Reuse a stored decision for identical evidence; the evidence gate still runs on it.
     verdict_cache: bool = False
+    # False is discovery-only (fleet policy model_mode off): no triage and config may be None.
+    advisory: bool = True
+    # Profile IDs ("language/name") to scan; None scans the whole automatic plan.
+    profiles: frozenset[str] | None = None
 
 
 class ProviderBreaker:
@@ -298,7 +302,7 @@ def check_endpoint(config, label):
 def preflight(options):
     if not options.joern_home.is_dir():
         raise VeriFlowError("Joern home is not a directory")
-    configs = [("Advisory", options.config)]
+    configs = [("Advisory", options.config)] if options.advisory else []
     if options.discovery is not None:
         configs.append(("LLM discovery", options.discovery.config))
     for label, config in configs:
@@ -1136,7 +1140,7 @@ def run_repository(
                 raise VeriFlowError(f"Duplicate repo_id; row {duplicate} already processed it")
             row = normalized(row)
             classification = row.get("classification")
-            for label, config in [("advisory", options.config)] + (
+            for label, config in ([("advisory", options.config)] if options.advisory else []) + (
                 [("LLM discovery", options.discovery.config)] if options.discovery else []
             ):
                 if classification not in config.allowed_classifications:
@@ -1162,6 +1166,12 @@ def run_repository(
             run, manifest, _ = verified_source(store, state["run_id"])
             state["snapshot_id"] = manifest.snapshot_id
             detected, plan = joern_selection.selection(manifest, "auto", store)
+            if options.profiles is not None:
+                plan = [
+                    (language, profile)
+                    for language, profile in plan
+                    if f"{language}/{profile or 'default'}" in options.profiles
+                ]
             state["detected_languages"] = detected
             record.update(detected_languages=detected, profiles=len(plan))
         if options.overlap_scan_triage:
@@ -1173,8 +1183,10 @@ def run_repository(
                 discover(
                     store, detected, state["profiles"], options, log, state["discovery"], breaker
                 )
-            state["triage"] = triage_profiles(
-                store, state["run_id"], state["profiles"], options, log, breaker
+            state["triage"] = (
+                triage_profiles(store, state["run_id"], state["profiles"], options, log, breaker)
+                if options.advisory
+                else {"states": {}, "provider_calls": 0, "stopped": "advisory_disabled"}
             )
         state["ledger"] = export(
             store,

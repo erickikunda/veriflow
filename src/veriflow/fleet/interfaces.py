@@ -9,7 +9,12 @@ from veriflow.fleet.contracts import (
     ProgressUpdate,
     ResultManifest,
 )
-from veriflow.fleet.schemas import ClaimResponse, CompleteResponse, HeartbeatResponse
+from veriflow.fleet.schemas import (
+    ClaimResponse,
+    CompleteResponse,
+    HeartbeatResponse,
+    ProgressResult,
+)
 
 
 @dataclass(frozen=True)
@@ -37,7 +42,7 @@ class JobStore(Protocol):
 
     def heartbeat(self, authority: Authority) -> HeartbeatResponse: ...
 
-    def progress(self, authority: Authority, updates: list[ProgressUpdate]) -> int: ...
+    def progress(self, authority: Authority, updates: list[ProgressUpdate]) -> ProgressResult: ...
 
     def complete(self, authority: Authority, manifest: ResultManifest) -> CompleteResponse: ...
 

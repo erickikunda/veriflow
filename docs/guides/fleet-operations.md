@@ -79,6 +79,35 @@ Dispatch can be set to `suspended` or `draining` for the whole fleet or one tena
 claims; running work continues until it finishes or its lease expires. Every change is versioned
 and audited. The admin route arrives in F13; the service method exists now.
 
+## Workers
+
+```bash
+veriflow fleet worker --config fleet.json --owner worker-1 --workspace /scratch \
+  --backend container --image <registry>/veriflow@sha256:<digest> --resource-class standard
+```
+
+A worker claims one job at a time and runs it in `<workspace>/<attempt>`. That directory holds
+the request, the verified inputs, a private SQLite state and the output; it is wiped after the
+attempt. The worker renews its lease every third of `lease_seconds` on its own thread. When a
+renewal is refused, or no renewal succeeds for almost a lease, it stops the runner and
+publishes nothing. Another worker takes the job after reconciliation and backoff.
+
+- `--backend local` runs the runner as a child process group on the worker host. It is for
+  development and synthetic fixtures only, and the production profile refuses it.
+- `--backend container` runs each attempt with `--network none`, a read-only root, no
+  capabilities, `no-new-privileges`, the resource class's CPU and memory, and only the
+  workspace mounted. The worker needs the container engine; the scanner container never gets
+  the engine socket. A container attempt has not been run yet; qualify the image first.
+- SIGTERM or SIGINT drains: no new claims, and the current attempt either finishes or, after
+  300 s, is stopped and closed as `internal/worker_draining` so that it retries.
+- `--retained-root DIR --retained-integration ID` serves development archives for `retained`
+  sources. Git and GCS acquisition arrive with the F07 integrations.
+- A killed worker leaves its scratch directory; delete stale `att-*` directories when the
+  worker is not running.
+
+The policy's `overall_deadline_seconds` bounds each attempt. Model use is refused until F09: a
+policy with a model mode other than `off` fails with `input_rejected/model_use_not_available`.
+
 ## Artifact store
 
 `artifact_backend` in the fleet configuration names one object store:

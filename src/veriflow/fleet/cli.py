@@ -114,3 +114,80 @@ def artifacts_check_command(
             bind.dispose()
 
     perform(operation)
+
+
+@fleet_app.command("worker")
+def worker_command(
+    config: ConfigOption,
+    owner: Annotated[str, typer.Option(help="Worker identity recorded on each attempt")],
+    workspace: Annotated[Path, typer.Option(help="Private scratch root for attempts")],
+    joern_home: Annotated[
+        Path | None, typer.Option(help="Joern CLI directory (local backend)")
+    ] = None,
+    backend: Annotated[str, typer.Option(help="local (development) or container")] = "local",
+    image: Annotated[str | None, typer.Option(help="Pinned runner image (container)")] = None,
+    resource_class: Annotated[
+        list[str] | None, typer.Option(help="Resource class to claim; repeatable")
+    ] = None,
+    retained_root: Annotated[
+        Path | None, typer.Option(help="Directory of retained development archives")
+    ] = None,
+    retained_integration: Annotated[
+        list[str] | None, typer.Option(help="Integration ID served from the retained root")
+    ] = None,
+    max_jobs: Annotated[int | None, typer.Option(help="Stop after this many attempts")] = None,
+    idle_seconds: Annotated[float, typer.Option(help="Wait when no work is eligible")] = 5.0,
+):
+    """Claim and run attempts until stopped; SIGTERM or SIGINT drains, then exits."""
+    import signal
+
+    from veriflow.cli import perform
+    from veriflow.domain import VeriFlowError
+    from veriflow.fleet import artifacts, backends, persistence
+    from veriflow.fleet import config as fleet_config
+    from veriflow.fleet.queue import QueueService
+    from veriflow.fleet.worker import Worker, WorkerSettings
+
+    def operation():
+        loaded = fleet_config.load(config)
+        classes = tuple(resource_class or [item.id for item in loaded.catalog.resource_classes])
+        if backend == "local":
+            if loaded.deployment_profile != "development":
+                raise VeriFlowError("The local backend is development-only; use container")
+            if joern_home is None:
+                raise VeriFlowError("The local backend needs --joern-home")
+            runner = backends.LocalBackend(joern_home)
+        elif backend == "container":
+            if image is None or len(classes) != 1:
+                raise VeriFlowError("The container backend needs --image and one resource class")
+            runner = backends.ContainerBackend(image, loaded.catalog.resource_class(classes[0]))
+        else:
+            raise VeriFlowError("Backend must be local or container")
+        bind = persistence.engine(
+            persistence.database_url(loaded.database_url_env), loaded.database
+        )
+        persistence.check_schema(bind)
+        queue = QueueService(bind, loaded.queue, artifact_root=loaded.artifact_backend.prefix)
+        worker = Worker(
+            queue,
+            artifacts.open_store(loaded.artifact_backend),
+            runner,
+            loaded,
+            WorkerSettings(
+                owner=owner,
+                workspace_root=workspace.absolute(),
+                resource_classes=classes,
+                retained_root=None if retained_root is None else retained_root.absolute(),
+                retained_integrations=tuple(retained_integration or ()),
+                idle_seconds=idle_seconds,
+            ),
+        )
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sent, lambda *_: worker.drain())
+        try:
+            outcomes = worker.run(max_jobs=max_jobs)
+        finally:
+            bind.dispose()
+        return {"owner": owner, "attempts": len(outcomes), "outcomes": outcomes}
+
+    perform(operation)

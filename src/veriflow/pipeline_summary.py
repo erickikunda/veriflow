@@ -126,6 +126,14 @@ def repository_summary(state, options):
         for f in findings
         if f["advisory"] == "not_triaged" or f["triage_state"] in NO_RESULT_STATES
     )
+    if not getattr(options, "advisory", True):
+        # Discovery-only by policy: untriaged candidates are expected, not a failure.
+        if findings:
+            gaps.append(
+                f"Advisory triage is disabled by policy; {len(findings)} candidates are "
+                "discovery-only and untriaged"
+            )
+        unanswered = Counter()
     if unanswered:
         problems.append(
             f"{sum(unanswered.values())} candidates have no model answer ("
@@ -175,8 +183,9 @@ def repository_summary(state, options):
         "detected_languages": state["detected_languages"],
         "duration_seconds": state.get("duration_seconds"),
         "time_by_stage": by_stage(state.get("steps", [])),
-        "provider": options.config.provider,
-        "model": options.config.model,
+        "provider": options.config.provider if getattr(options, "advisory", True) else None,
+        "model": options.config.model if getattr(options, "advisory", True) else None,
+        "advisory": "enabled" if getattr(options, "advisory", True) else "disabled_by_policy",
         "unmetered": options.unmetered,
         "degraded_evidence_allowed": options.allow_degraded_evidence,
         "llm_discovery": options.discovery is not None,
@@ -241,8 +250,9 @@ def run_summary(
         else "partial"
         if statuses["partial"]
         else "completed",
-        "provider": options.config.provider,
-        "model": options.config.model,
+        "provider": options.config.provider if getattr(options, "advisory", True) else None,
+        "model": options.config.model if getattr(options, "advisory", True) else None,
+        "advisory": "enabled" if getattr(options, "advisory", True) else "disabled_by_policy",
         "unmetered": options.unmetered,
         "degraded_evidence_allowed": options.allow_degraded_evidence,
         "llm_discovery": options.discovery is not None,

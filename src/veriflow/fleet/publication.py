@@ -233,7 +233,11 @@ def orphan_report(bind, store, backend, *, limit=1000, after=None, apply=False, 
             referenced = {
                 row.object_key
                 for row in connection.execute(
-                    text("SELECT object_key FROM fleet.artifacts WHERE object_key = ANY(:keys)"),
+                    text(
+                        "SELECT object_key FROM fleet.artifacts WHERE object_key = ANY(:keys) "
+                        "UNION SELECT object_key FROM fleet.log_chunks "
+                        "WHERE object_key = ANY(:keys)"
+                    ),
                     {"keys": [info.key for info in objects]},
                 )
             }

@@ -671,6 +671,13 @@ coverage semantics. Kill one worker; another finishes the retained job. A restar
 attempt does not depend on the old workspace. Keep old local CSV tests passing.
 No cross-pod stage-resume guarantee exists yet: failed repository work restarts.
 
+**As built (F05, [record](../development/fleet-f05.md)):** the runner reuses `run_pipeline`
+for one row with two new options: `advisory=False` for discovery-only runs, and a `profiles`
+filter. The required profile set is pinned when acquisition is accepted. Acquisition supports
+retained development archives only, until F07. The monitoring snapshot is assembled in F06
+from the milestones, progress snapshots, heartbeat times and log chunks that F05 records. The
+container backend exists, but no attempt has run in a container yet.
+
 ### F06 — Authenticated API, CLI, initial UI and versioned policies
 
 **Work:** Expose versioned endpoints for submission, scan/job status, event pagination,

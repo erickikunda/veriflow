@@ -29,7 +29,7 @@ from veriflow.domain import VeriFlowError
 
 SCHEMA = "fleet"
 VERSION_TABLE = "fleet_alembic_version"
-HEAD = "f0004"
+HEAD = "f0005"
 ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 metadata = MetaData(schema=SCHEMA)
 Json = JSONB()
@@ -279,6 +279,8 @@ Table(
     ts("started_at", now=True),
     ts("finished_at", nullable=True),
     ident("failure_category", 32, nullable=True),
+    # f0005: server time of the last accepted heartbeat (monitoring only).
+    ts("last_heartbeat_at", nullable=True),
     fk(["tenant_id", "job_id"], "jobs", ["tenant_id", "job_id"], "fk_attempts_job"),
     UniqueConstraint("tenant_id", "attempt_id", name="uq_attempts_tenant"),
     UniqueConstraint("job_id", "attempt_number", name="uq_attempts_number"),
@@ -381,6 +383,8 @@ Table(
     Column("total_units", BigInteger),
     ident("unit", 16, nullable=True),
     ident("reason_code", nullable=True),
+    # f0005: digest of the update at last_sequence, to tell a duplicate from a conflict.
+    digest("last_digest", nullable=True),
     ts("received_at", now=True),
     ts("observed_at"),
     ts("last_progress_at", now=True),
@@ -659,6 +663,37 @@ Table(
     ),
     CheckConstraint("expires_at > created_at", name="ck_grants_expiry"),
     Index("ix_grants_expires", "expires_at"),
+)
+
+
+# f0005: phase and profile milestones of each attempt, for the monitoring timeline.
+
+Table(
+    "attempt_milestones",
+    metadata,
+    ident("attempt_id", primary_key=True),
+    Column("sequence", Integer, primary_key=True),
+    tenant(),
+    ident("scan_id"),
+    Column("generation", Integer, nullable=False),
+    ident("phase", 16),
+    ident("state", 16),
+    ident("language", 32, nullable=True),
+    ident("profile", 80, nullable=True),
+    Column("total_units", BigInteger),
+    ident("unit", 16, nullable=True),
+    ident("reason_code", nullable=True),
+    ts("observed_at"),
+    ts("received_at", now=True),
+    fk(
+        ["tenant_id", "attempt_id"],
+        "attempts",
+        ["tenant_id", "attempt_id"],
+        "fk_milestones_attempt",
+    ),
+    fk(["tenant_id", "scan_id"], "scans", ["tenant_id", "scan_id"], "fk_milestones_scan"),
+    CheckConstraint("sequence >= 1 AND generation >= 1", name="ck_milestones_counts"),
+    Index("ix_milestones_scan", "tenant_id", "scan_id", "received_at"),
 )
 
 

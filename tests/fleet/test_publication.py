@@ -98,8 +98,14 @@ def test_scan_result_projects_coverage(setup):
     projection = setup.fleet.query(
         "SELECT * FROM fleet.result_projections WHERE stage = 'repository_scan'"
     )[0]
-    assert projection.expected_profiles == 1
-    assert projection.coverage == {"completed": 1, "failed": 0, "skipped": 0, "unsupported": 0}
+    expected = len(setup.fleet.scan_row(claim.job.scan_id).expected_profiles)
+    assert projection.expected_profiles == expected == 24
+    assert projection.coverage == {
+        "completed": expected,
+        "failed": 0,
+        "skipped": 0,
+        "unsupported": 0,
+    }
 
 
 @pytest.mark.parametrize(

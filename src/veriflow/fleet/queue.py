@@ -17,9 +17,15 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from veriflow.domain import VeriFlowError
-from veriflow.fleet.contracts import RETRYABLE_FAILURES, FailureCategory, ResultManifest, digest
+from veriflow.fleet.contracts import (
+    RETRYABLE_FAILURES,
+    FailureCategory,
+    ProgressUpdate,
+    ResultManifest,
+    digest,
+)
 from veriflow.fleet.persistence import safe
-from veriflow.fleet.policies import PolicySettings
+from veriflow.fleet.policies import PolicySettings, selected_profiles
 from veriflow.fleet.schemas import (
     ARCHIVE_TYPES,
     ClaimInput,
@@ -27,11 +33,14 @@ from veriflow.fleet.schemas import (
     CompleteResponse,
     ContractRejected,
     HeartbeatResponse,
+    ProgressResult,
 )
 
 ACTIVE_JOB_STATES = ("blocked", "queued", "running", "retry_wait")
 RESUMABLE_JOB_STATES = ("failed", "dead", "cancelled")
 RECEIPT_DAYS = 30
+# Counter-only progress is written at most once per attempt in this many seconds.
+COALESCE_SECONDS = 5
 INPUTS = TypeAdapter(ClaimInput)
 
 
@@ -41,6 +50,11 @@ def rejected(code, status, message):
 
 def lost_authority():
     return rejected("lost_authority", 409, "The attempt no longer holds this job")
+
+
+def log_path(number):
+    """The attempt-relative path of log chunk number (1-based)."""
+    return f"logs/chunk-{int(number):06d}.ndjson"
 
 
 def new_id(prefix):
@@ -210,10 +224,10 @@ class QueueService:
                     text(
                         "INSERT INTO fleet.scans (scan_id, tenant_id, submission_id, row_number, "
                         "repository_id, policy_id, policy_version, policy_digest, "
-                        "effective_policy, input_identity, desired_state, created_at, updated_at)"
-                        " VALUES (:scan, :tenant, :submission, :row, :repository, :policy, "
-                        ":version, :digest, CAST(:settings AS jsonb), CAST(:identity AS jsonb), "
-                        "'active', :now, :now)"
+                        "effective_policy, input_identity, expected_profiles, desired_state, "
+                        "created_at, updated_at) VALUES (:scan, :tenant, :submission, :row, "
+                        ":repository, :policy, :version, :digest, CAST(:settings AS jsonb), "
+                        "CAST(:identity AS jsonb), CAST(:expected AS jsonb), 'active', :now, :now)"
                     ),
                     {
                         "scan": scan_id,
@@ -226,6 +240,9 @@ class QueueService:
                         "digest": policy_digest,
                         "settings": jsonb(settings.model_dump(mode="json")),
                         "identity": None if identity is None else jsonb(identity),
+                        "expected": None
+                        if stage == "acquire"
+                        else jsonb(self.expected_profiles(settings)),
                         "now": now,
                     },
                 )
@@ -248,6 +265,12 @@ class QueueService:
             return scan_id, job_id
 
         return self._run(run, "Scan creation failed")
+
+    @staticmethod
+    def expected_profiles(settings):
+        """The pinned required profile set of a policy, before any scan runs."""
+        settings = PolicySettings.model_validate(settings, strict=False)
+        return [item["profile_id"] for item in selected_profiles(settings)]
 
     def _insert_job(
         self,
@@ -446,9 +469,10 @@ class QueueService:
                 lease = now + timedelta(seconds=self.settings.lease_seconds)
                 connection.execute(
                     text(
-                        "UPDATE fleet.attempts SET lease_expires_at = :lease WHERE attempt_id = :a"
+                        "UPDATE fleet.attempts SET lease_expires_at = :lease, "
+                        "last_heartbeat_at = :now WHERE attempt_id = :a"
                     ),
-                    {"lease": lease, "a": attempt.attempt_id},
+                    {"lease": lease, "now": now, "a": attempt.attempt_id},
                 )
                 cancel = (
                     state.state == "cancelled"
@@ -471,6 +495,201 @@ class QueueService:
         job = lock_job(connection, authority.job_id)
         attempt = lock_attempt(connection, authority.attempt_id)
         return scan, job, attempt, self.clock.now(connection)
+
+    # Progress and logs
+
+    def progress(self, authority, updates):
+        """Apply worker progress for the live attempt; the projection never moves backwards.
+
+        A higher sequence is applied; the same sequence with the same content is a duplicate;
+        anything else is rejected. A phase or profile change is a milestone and is written at
+        once; a counter-only change is written at most once per COALESCE_SECONDS. Server time
+        decides freshness, so worker clock skew cannot make progress look newer.
+        """
+        updates = [
+            item
+            if isinstance(item, ProgressUpdate)
+            else ProgressUpdate.model_validate(item, strict=False)
+            for item in updates
+        ]
+        counts = {"accepted": 0, "duplicates": 0, "rejected": 0}
+
+        def run():
+            with self.bind.begin() as connection:
+                attempt = lock_attempt(connection, authority.attempt_id)
+                now = self.clock.now(connection)
+                if not holds(attempt, authority, now):
+                    raise lost_authority()
+                scan_id = connection.execute(
+                    text("SELECT scan_id FROM fleet.jobs WHERE job_id = :j"),
+                    {"j": attempt.job_id},
+                ).scalar()
+                snapshot = connection.execute(
+                    text("SELECT * FROM fleet.progress_snapshots WHERE attempt_id = :a FOR UPDATE"),
+                    {"a": attempt.attempt_id},
+                ).first()
+                for update in sorted(updates, key=lambda item: item.sequence):
+                    if (
+                        update.attempt_id,
+                        update.job_id,
+                        update.scan_id,
+                        update.generation,
+                        update.execution_epoch,
+                    ) != (
+                        attempt.attempt_id,
+                        attempt.job_id,
+                        scan_id,
+                        attempt.generation,
+                        attempt.execution_epoch,
+                    ):
+                        counts["rejected"] += 1
+                        continue
+                    found = digest(update.model_dump(mode="json"))
+                    last = snapshot.last_sequence if snapshot is not None else 0
+                    if update.sequence < last:
+                        counts["rejected"] += 1
+                        continue
+                    if update.sequence == last:
+                        counts["duplicates" if found == snapshot.last_digest else "rejected"] += 1
+                        continue
+                    counts["accepted"] += 1
+                    shape = (update.phase.value, update.state, update.language, update.profile)
+                    milestone = snapshot is None or shape != (
+                        snapshot.phase,
+                        snapshot.state,
+                        snapshot.language,
+                        snapshot.profile,
+                    )
+                    if milestone:
+                        self._milestone(connection, attempt, scan_id, update, now)
+                    elif snapshot.received_at > now - timedelta(seconds=COALESCE_SECONDS):
+                        continue
+                    snapshot = self._snapshot(connection, attempt, scan_id, update, found, now)
+                return ProgressResult(**counts)
+
+        return self._run(run, "Progress update failed")
+
+    def _milestone(self, connection, attempt, scan_id, update, now):
+        connection.execute(
+            text(
+                "INSERT INTO fleet.attempt_milestones (attempt_id, sequence, tenant_id, scan_id, "
+                "generation, phase, state, language, profile, total_units, unit, reason_code, "
+                "observed_at, received_at) VALUES (:a, :q, :t, :s, :g, :phase, :state, :lang, "
+                ":profile, :total, :unit, :reason, :observed, :now)"
+            ),
+            {
+                "a": attempt.attempt_id,
+                "q": update.sequence,
+                "t": attempt.tenant_id,
+                "s": scan_id,
+                "g": attempt.generation,
+                "phase": update.phase.value,
+                "state": update.state,
+                "lang": update.language,
+                "profile": update.profile,
+                "total": update.total_units,
+                "unit": update.unit,
+                "reason": update.reason_code,
+                "observed": update.observed_at,
+                "now": now,
+            },
+        )
+
+    def _snapshot(self, connection, attempt, scan_id, update, found, now):
+        return connection.execute(
+            text(
+                "INSERT INTO fleet.progress_snapshots (attempt_id, tenant_id, scan_id, "
+                "generation, last_sequence, last_digest, phase, state, language, profile, "
+                "completed_units, total_units, unit, reason_code, received_at, observed_at, "
+                "last_progress_at) VALUES (:a, :t, :s, :g, :q, :d, :phase, :state, :lang, "
+                ":profile, :done, :total, :unit, :reason, :now, :observed, :now) "
+                "ON CONFLICT (attempt_id) DO UPDATE SET last_sequence = EXCLUDED.last_sequence, "
+                "last_digest = EXCLUDED.last_digest, phase = EXCLUDED.phase, "
+                "state = EXCLUDED.state, language = EXCLUDED.language, "
+                "profile = EXCLUDED.profile, completed_units = EXCLUDED.completed_units, "
+                "total_units = EXCLUDED.total_units, unit = EXCLUDED.unit, "
+                "reason_code = EXCLUDED.reason_code, received_at = EXCLUDED.received_at, "
+                "observed_at = EXCLUDED.observed_at, last_progress_at = EXCLUDED.last_progress_at "
+                "RETURNING *"
+            ),
+            {
+                "a": attempt.attempt_id,
+                "t": attempt.tenant_id,
+                "s": scan_id,
+                "g": attempt.generation,
+                "q": update.sequence,
+                "d": found,
+                "phase": update.phase.value,
+                "state": update.state,
+                "lang": update.language,
+                "profile": update.profile,
+                "done": update.completed_units,
+                "total": update.total_units,
+                "unit": update.unit,
+                "reason": update.reason_code,
+                "observed": update.observed_at,
+                "now": now,
+            },
+        ).first()
+
+    def log_chunk(self, authority, number, first_cursor, last_cursor, entries, staged):
+        """Register one verified log chunk object of the live attempt; a retry is a no-op."""
+        from veriflow.fleet.artifacts import attempt_key
+
+        def run():
+            with self.bind.begin() as connection:
+                attempt = lock_attempt(connection, authority.attempt_id)
+                now = self.clock.now(connection)
+                if not holds(attempt, authority, now):
+                    raise lost_authority()
+                scan_id = connection.execute(
+                    text("SELECT scan_id FROM fleet.jobs WHERE job_id = :j"),
+                    {"j": attempt.job_id},
+                ).scalar()
+                expected = attempt_key(
+                    self.artifact_root,
+                    attempt.tenant_id,
+                    scan_id,
+                    attempt.job_id,
+                    attempt.attempt_id,
+                    attempt.generation,
+                    log_path(number),
+                )
+                if staged.object_key != expected:
+                    raise rejected("artifact_invalid", 422, "Log chunk is not this attempt's")
+                existing = connection.execute(
+                    text(
+                        "SELECT sha256 FROM fleet.log_chunks WHERE attempt_id = :a "
+                        "AND chunk_number = :n"
+                    ),
+                    {"a": attempt.attempt_id, "n": number},
+                ).first()
+                if existing is not None:
+                    if existing.sha256 != staged.sha256:
+                        raise rejected("log_chunk_conflict", 409, "Log chunk already differs")
+                    return False
+                connection.execute(
+                    text(
+                        "INSERT INTO fleet.log_chunks (attempt_id, chunk_number, tenant_id, "
+                        "first_cursor, last_cursor, entries, byte_length, object_key, sha256, "
+                        "created_at) VALUES (:a, :n, :t, :f, :l, :e, :b, :k, :d, :now)"
+                    ),
+                    {
+                        "a": attempt.attempt_id,
+                        "n": number,
+                        "t": attempt.tenant_id,
+                        "f": first_cursor,
+                        "l": last_cursor,
+                        "e": entries,
+                        "b": staged.length,
+                        "k": staged.object_key,
+                        "d": staged.sha256,
+                        "now": now,
+                    },
+                )
+                return True
+
+        return self._run(run, "Log chunk registration failed")
 
     # Completion
 
@@ -755,12 +974,18 @@ class QueueService:
                 "receipt": reference(receipts[0]),
             }
         )
+        # The required profile set is pinned before the scan job exists.
         connection.execute(
             text(
-                "UPDATE fleet.scans SET input_identity = CAST(:i AS jsonb), updated_at = :now "
-                "WHERE scan_id = :s"
+                "UPDATE fleet.scans SET input_identity = CAST(:i AS jsonb), "
+                "expected_profiles = CAST(:e AS jsonb), updated_at = :now WHERE scan_id = :s"
             ),
-            {"i": jsonb(identity), "now": now, "s": scan.scan_id},
+            {
+                "i": jsonb(identity),
+                "e": jsonb(self.expected_profiles(scan.effective_policy)),
+                "now": now,
+                "s": scan.scan_id,
+            },
         )
         event(connection, scan.tenant_id, "scan", scan.scan_id, "service", "input_captured")
         self._insert_job(

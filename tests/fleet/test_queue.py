@@ -177,8 +177,8 @@ def manifest(claim, stage=None, **changes):
                 "access": "report",
             }
         ]
-        expected = ["python/default"]
-        coverage = [{"profile_id": "python/default", "outcome": "completed"}]
+        expected = QueueService.expected_profiles(POLICY)
+        coverage = [{"profile_id": item, "outcome": "completed"} for item in expected]
     document = {
         "tenant_id": claim.job.tenant_id,
         "scan_id": claim.job.scan_id,
